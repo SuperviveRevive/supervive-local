@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 /**
  * Mode tables for the clean-room Loki match server, all paths verified against
@@ -26,7 +27,7 @@ export interface ModeInfo {
 }
 
 const file = JSON.parse(
-  readFileSync(new URL("./data/usmap-enums-204.json", import.meta.url).pathname, "utf8"),
+  readFileSync(fileURLToPath(new URL("./data/usmap-enums-204.json", import.meta.url)), "utf8"),
 ) as UsmapEnums;
 
 export const ELOKI_GAME_MODE_TYPE = file.enums.ELokiGameModeType;

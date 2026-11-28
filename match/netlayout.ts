@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { BitWriter } from "./bits.ts";
 
 /**
@@ -37,7 +38,7 @@ export type NetLayout = Map<string, NetClassEntry>;
 let cached: { path: string; layout: NetLayout } | null = null;
 
 export function loadNetLayout(
-  path = new URL("./data/sv-replayout-204.json", import.meta.url).pathname,
+  path = fileURLToPath(new URL("./data/sv-replayout-204.json", import.meta.url)),
 ): NetLayout {
   if (cached?.path === path) return cached.layout;
   const file = JSON.parse(readFileSync(path, "utf8")) as SvLayoutFile;

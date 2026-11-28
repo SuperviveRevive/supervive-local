@@ -1,0 +1,60 @@
+# SUPERVIVE Revive — Local Edition, containerised backend + match server.
+#
+# Host networking is deliberate, not laziness:
+#   * server/lib/config.ts addressAllowed() only ever accepts loopback unless
+#     REVIVE_LAN=1. Behind a Docker bridge the client's requests arrive from the
+#     bridge gateway (172.17.0.1), so a bridged setup would 403 every solo game
+#     unless you also opened it up to the whole LAN.
+#   * the match server is UDP (REVIVE_MATCH_PORT) and the client is told its
+#     address by the backend. Bridge NAT breaks that return path.
+# Host mode keeps 127.0.0.1 meaning the same thing inside and outside.
+#
+# The game install is mounted READ-ONLY. Nothing in here ever writes to it.
+# The TLS proxy (client/proxy.mjs) stays on the host on purpose: it installs a
+# per-install CA into the trust store the game process uses, which a container
+# cannot reach.
+
+x-common: &common
+  build: .
+  image: supervive-revive-local:dev
+  network_mode: host
+  env_file:
+    - path: .env
+      required: false
+  volumes:
+    - ./local-data:/data
+  restart: unless-stopped
+
+services:
+  backend:
+    <<: *common
+    container_name: revive-backend
+    command: ["bun", "server/main.ts"]
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch(`http://127.0.0.1:${process.env.REVIVE_PORT||24970}/`).then(()=>process.exit(0)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  match:
+    <<: *common
+    container_name: revive-match
+    command: ["bun", "match/run.ts"]
+    depends_on:
+      backend:
+        condition: service_healthy
+    # match/run.ts DELETEs its registration on SIGTERM; give it room to land.
+    stop_grace_period: 10s
+
+  # One-shot: reads your own install and writes generated/ into the volume.
+  #   GAME=/path/to/SUPERVIVE docker compose run --rm setup
+  setup:
+    <<: *common
+    container_name: revive-setup
+    profiles: ["tools"]
+    restart: "no"
+    volumes:
+      - ./local-data:/data
+      - ${GAME:-/nonexistent}:/game:ro
+    command: ["bun", "tools/setup.ts", "--game", "/game", "--data", "/data"]

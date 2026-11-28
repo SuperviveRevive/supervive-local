@@ -1,0 +1,304 @@
+{
+ "airships": {
+  "Config": {
+   "enabled": "false"
+  }
+ },
+ "alpharewardstracker": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "armoryitemprogression": {
+  "Config": {
+   "enabled": "false"
+  }
+ },
+ "armoryonboarding": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "armoryseasonalitems": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "consolecommands": {
+  "Config": {
+   "globalinvalidation": "Slate.EnableGlobalInvalidation True",
+   "worldwidgetignorenotvisible": "Slate.WorldWidgetIgnoreNotVisibleWidgets True",
+   "worldwidgetzorder": "Slate.WorldWidgetZOrder 0"
+  }
+ },
+ "coregamerouting": {
+  "Config": {
+   "enabled": "false"
+  }
+ },
+ "cosmeticeffectsoverride": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "cosmeticspick": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "currencies": {
+  "Config": {
+   "herotoken": "hero",
+   "namespace": "loki"
+  }
+ },
+ "customgames": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "debugspectate": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "discord": {
+  "Config": {
+   "enabled": "false"
+  }
+ },
+ "dropin": {
+  "Config": {
+   "enabled": "true",
+   "popupenabled": "true"
+  }
+ },
+ "dropscreentitles": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "endofgame": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "eog.missions": {
+  "Config": {
+   "enabled": "false"
+  }
+ },
+ "featuredcreatorbanner": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "glider": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "hype": {
+  "Config": {
+   "augmentvote": "true"
+  }
+ },
+ "inventory": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "leaderboards": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "lobby_survey": {
+  "Config": {
+   "enabled": "false"
+  }
+ },
+ "lobby_survey_menu": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "lobbyrewards": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "loginrewards": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "mailbox": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "mastery": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "missions": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "motd": {
+  "Config": {
+   "enabled": "false",
+   "key": "august-motd",
+   "text": "All the default controls have been changed this playtest. \nPlease give them a try and give us your feedback.",
+   "title": "Welcome to SUPERVIVE!"
+  }
+ },
+ "party": {
+  "Config": {
+   "initialhero": "Hero:sniper"
+  }
+ },
+ "permanentrewards": {
+  "Config": {
+   "enabled": "true",
+   "first": "10",
+   "second": "18",
+   "third": "28"
+  }
+ },
+ "personalization": {
+  "Config": {
+   "clientprofile": "true"
+  }
+ },
+ "playerarmory": {
+  "Config": {
+   "bulkcapsuleopenlimit": "10",
+   "enabled": "true"
+  }
+ },
+ "playtest": {
+  "Config": {
+   "discordurl": "https://discord.gg/supervive",
+   "referralurl": "https://accounts.theorycraftgames.com/refer-a-friend",
+   "surveyurl": "https://www.surveymonkey.com/r/SVTETRA"
+  }
+ },
+ "practice": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "prelaunch": {
+  "Config": {
+   "cta_url": "https://youtu.be/jOmGuZk9bVI"
+  }
+ },
+ "primarystatsselection": {
+  "Config": {
+   "enabled": "false"
+  }
+ },
+ "rankedsettings": {
+  "Config": {
+   "default-costs": "10,20,25,25,30,35",
+   "default-perftype": "scalingKills",
+   "default-placements": "35,30,20,15,10,5,0,0",
+   "default-pointsperrank": "200",
+   "internal1-costs": "10,20,25,25,30,35",
+   "internal1-placements": "35,30,20,15,10,5,0,0",
+   "internal1-pointsperrank": "200",
+   "legendcutoff": "100",
+   "test-costs": "10,20,25,25,30,30",
+   "test-placements": "35,30,20,15,10,5,0,0",
+   "test-pointsperrank": "200",
+   "testbotfill-costs": "10,20,25,25,30,35",
+   "testbotfill-placements": "35,30,20,15,10,5,0,0",
+   "testbotfill-pointsperrank": "200"
+  }
+ },
+ "seasonalbattlepass": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "selectservers": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "serverselectcheckbox": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "serverselectnetworkacceleration": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "serverselectregionroutes": {
+  "Config": {
+   "enabled": "false"
+  }
+ },
+ "spray": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "storefront": {
+  "Config": {
+   "currencybannerentitlementsku": "storeofferentitlement:s2special",
+   "currencybannersku": "storeoffer:s2special",
+   "enabled": "true",
+   "tosurl": "https://auth.theorycraftgames.com/terms-of-service"
+  }
+ },
+ "supporterpacks": {
+  "Config": {
+   "enabled": "false"
+  }
+ },
+ "supporterpacksbanner": {
+  "Config": {
+   "enabled": "false"
+  }
+ },
+ "thankyou": {
+  "Config": {
+   "enabled": "true",
+   "skus": "bundle:starter2024,bundle:supporter2024"
+  }
+ },
+ "uniquedisplaynames": {
+  "Config": {
+   "changeinlobby": "false",
+   "enabled": "true"
+  }
+ },
+ "voicechat": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "webstore": {
+  "Config": {
+   "coinsurl": "store.theorycraftgames.com/currencies/theorycraft_coins?option=",
+   "packsurl": "store.theorycraftgames.com/packs/supporter_pack?option="
+  }
+ },
+ "wishlistbanner": {
+  "Config": {
+   "enabled": "true"
+  }
+ },
+ "wisp": {
+  "Config": {
+   "enabled": "true"
+  }
+ }
+}

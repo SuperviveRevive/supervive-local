@@ -119,16 +119,18 @@ try {
   const conf = await a.c.call("GET", "/configuration/public");
   t.ok("client config points every service at the local TLS endpoint", conf.j?.ServiceHostnames?.coregame?.startsWith("https://127.0.0.1:") && conf.j.ServiceHostnames.messaging === `wss://localhost:${process.env.REVIVE_TLS_PORT || 24973}/lobby/notifications`);
   const man = await a.c.call("GET", "/content-service/manifest");
-  t.ok("content manifest lists every catalog spelling enabled", man.j?.Heroes?.["Hero:Alpha"]?.Status === "Enabled" && man.j.Heroes["Hero:alpha"]);
+  t.ok("content manifest lists each catalog asset once, lowercase, enabled (retail ids are lowercase)", man.j?.Heroes?.["hero:alpha"]?.Status === "enabled" && !man.j.Heroes["Hero:Alpha"] && Object.keys(man.j.Heroes).length === 2);
   const dis = await a.c.call("GET", "/content-service/manifest?nonEnabledOnly=true");
-  t.ok("nonEnabledOnly still returns the full roster — the manifest is the client's only source", Object.keys(dis.j?.Heroes || {}).length === Object.keys(man.j?.Heroes || {}).length && dis.j.Heroes["Hero:Alpha"]?.Status === "Enabled" && Object.keys(dis.j?.HeroCosmeticsBundles || {}).length === 4 && Object.keys(dis.j?.Emotes || {}).length === 2);
+  // Retail (capture 2026-01-04) answers nonEnabledOnly=true with Heroes {} and only the restricted assets
+  // (Status hidden / ownedonly / disabled). Nothing is restricted locally, so the honest answer is empty.
+  t.ok("nonEnabledOnly lists only restricted assets: none locally, same manifest head", Object.keys(dis.j?.Heroes || {}).length === 0 && Array.isArray(dis.j?.PatchVersions) && dis.j.ID === man.j.ID);
   const inv = await a.c.call("GET", `/inventory/players/${a.uid}`);
-  t.ok("inventory owns all assets", inv.j?.AssetEntries?.length === 10 && inv.j.AssetEntries.every((e: any) => e.IsOwned));
+  t.ok("inventory owns every catalog asset, once (spellings collapse to one lowercase id)", inv.j?.AssetEntries?.length === 5 && inv.j.AssetEntries.every((e: any) => e.IsOwned));
   const heroes = await a.c.call("GET", "/storefront/heroes");
-  t.ok("all hunters unlocked", heroes.j?.UnlockedHeroes?.length === 4);
+  t.ok("all hunters listed in the retail shape ({Etag, Heroes}, lowercase, no UnlockedHeroes)", heroes.j?.Heroes?.length === 2 && heroes.j.Heroes.includes("hero:alpha") && !("UnlockedHeroes" in heroes.j));
   t.eq("no shop", (await a.c.call("POST", "/order/x", {})).status, 400);
   const per = await a.c.call("PUT", `/personalization/players/${a.uid}/cosmeticsbundle/Hero:Alpha`, { CosmeticsBundle: "HeroCosmeticsBundle:AlphaDefault" });
-  t.eq("personalization stores a skin choice", per.j?.HeroCosmeticsBundlePreferences?.["Hero:Alpha"], "HeroCosmeticsBundle:AlphaDefault");
+  t.eq("personalization stores a skin choice", per.j?.HeroCosmeticsBundlePreferences?.["hero:alpha"], "herocosmeticsbundle:alphadefault");
   const unauth = await client(B1).call("GET", "/inventory/players/x");
   t.ok("anonymous calls get an empty answer, never another player's data", unauth.status === 200 && !unauth.j?.AssetEntries);
 
@@ -157,14 +159,14 @@ try {
   // --- parties ---
   const pa = await a.c.call("GET", "/party/parties");
   t.ok("every player has a party", pa.status === 200 && pa.j.ID && pa.j.OwnerID === a.uid && pa.j.Members.length === 1);
-  t.eq("default hero is the first catalog hero", pa.j.Members[0].HeroAssetID, "Hero:Alpha");
+  t.eq("default hero is the first catalog hero", pa.j.Members[0].HeroAssetID, "hero:alpha");
   const info = await a.c.call("GET", "/party/matchmaking/info");
   t.ok("queue info comes from queues.json with valid sizes", info.j?.Queues?.length === 2 && info.j.Queues.every((q: any) => q.Config.MaxPartySize > 0 && q.Config.MaxTeamSize > 0));
   const hero = await a.c.call("PUT", `/party/parties/${pa.j.ID}/members/${a.uid}`, { heroAssetID: "Hero:Beta", isReady: true });
-  t.ok("camelCase member update sets hero + ready, and picks that hero's skin", hero.j?.Members?.[0]?.HeroAssetID === "Hero:Beta" && hero.j.Members[0].IsReady && hero.j.Members[0].CosmeticsAssetID === "HeroCosmeticsBundle:BetaDefault");
+  t.ok("camelCase member update sets hero + ready, and picks that hero's skin", hero.j?.Members?.[0]?.HeroAssetID === "hero:beta" && hero.j.Members[0].IsReady && hero.j.Members[0].CosmeticsAssetID === "herocosmeticsbundle:betadefault");
   t.ok("party change is pushed on the messenger", !!(await msgA.wait((m) => m.includes(`/party/parties/${pa.j.ID}`))));
   const again = await a.c.call("GET", "/party/parties");
-  t.eq("hero choice persists across reads", again.j.Members[0].HeroAssetID, "Hero:Beta");
+  t.eq("hero choice persists across reads", again.j.Members[0].HeroAssetID, "hero:beta");
   const other = await b.c.call("PUT", `/party/parties/${pa.j.ID}/members/${a.uid}`, { heroAssetID: "Hero:Alpha" });
   t.eq("a non-member cannot edit someone else's party", other.status, 404);
   await a.c.call("POST", `/party/parties/${pa.j.ID}/sendInvite/${b.uid}`);
@@ -186,11 +188,11 @@ try {
   const m1 = await a.c.call("GET", `/core-game/matches/${mid}`);
   t.ok("match has 2 humans on one team + 2 bots", m1.j?.Participants?.length === 4 && m1.j.Participants.filter((p: any) => p.IsBot).length === 2 && m1.j.Participants.filter((p: any) => !p.IsBot).every((p: any) => p.TeamID === 1));
   t.eq("match starts in HeroSelect", m1.j.State, "HeroSelect");
-  t.ok("party hero carries into the match", m1.j.Participants.find((p: any) => p.ID === a.uid)?.HeroAssetID === "Hero:Beta");
+  t.ok("party hero carries into the match", m1.j.Participants.find((p: any) => p.ID === a.uid)?.HeroAssetID === "hero:beta");
   t.ok("match is pushed to both players", !!(await msgA.wait((m) => m.includes(`/core-game/matches/${mid}`))) && !!(await msgB.wait((m) => m.includes(`/core-game/matches/${mid}`))));
   t.eq("cannot pick for another player", (await a.c.call("PUT", `/core-game/matches/${mid}/player/${b.uid}`, { HeroAssetID: "Hero:Alpha" })).status, 403);
   const pk = await a.c.call("PUT", `/core-game/matches/${mid}/player/${a.uid}`, { HeroAssetID: "Hero:Alpha", LockedIn: true });
-  t.ok("hero pick + lock", pk.j?.PlayerInfo?.HeroAssetID === "Hero:Alpha" && pk.j.PlayerInfo.LockedIn === true);
+  t.ok("hero pick + lock", pk.j?.PlayerInfo?.HeroAssetID === "hero:alpha" && pk.j.PlayerInfo.LockedIn === true);
   const tp = await a.c.call("GET", `/core-game/players/${a.uid}/travel-plan`);
   t.ok("travel plan carries the queue's map and mode", tp.j?.TravelPlan?.MapName === "/Game/Test/LVL_Test" && tp.j.TravelPlan.GameMode === "TestMode");
   const ended = await waitFor(() => a.c.call("GET", `/core-game/matches/${mid}`), (r) => r.j?.State === "Complete", 8000);

@@ -34,9 +34,11 @@ export function pick(obj: any, ...names: string[]): any {
 /** "Hero:Foo", {PrimaryAssetType, PrimaryAssetName} or {Type, Name} → "Type:Name". */
 export function assetId(v: any): string {
   if (!v) return "";
-  if (typeof v === "string") return v;
+  // Lowercase: retail ids are lowercase everywhere ("hero:alchemist", "emote:firefoxbye"), and so is the
+  // catalog now; a mixed-case pick ("Hero:rocketjumper") would miss case-sensitive lookups such as skins[hero].
+  if (typeof v === "string") return v.toLowerCase();
   const t = pick(v, "PrimaryAssetType", "Type"), n = pick(v, "PrimaryAssetName", "Name");
-  if (t && n) return `${typeof t === "object" ? pick(t, "Name") : t}:${n}`;
+  if (t && n) return `${typeof t === "object" ? pick(t, "Name") : t}:${n}`.toLowerCase();
   return "";
 }
 
