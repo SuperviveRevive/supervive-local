@@ -10,7 +10,7 @@ import { assetId, error, json, noContent, nowIso, page, pick, type Ctx } from ".
 import { allProfiles, clientToken, lastLoginFrom, login, profileById, profileByName, profileFromToken, redeemAuthCode, tokenFor, uniqueName, type Profile } from "./accounts.ts";
 import { jwks } from "./jwt.ts";
 import { catalog, CLIENT_BUILD, queues } from "./catalog.ts";
-import { changed, contentManifest, heroesOut, inventory, loadoutOf, personalization } from "./players.ts";
+import { changed, contentManifest, nonEnabledManifest, heroesOut, inventory, loadoutOf, personalization } from "./players.ts";
 import { push } from "./messenger.ts";
 import { playStats } from "./play.ts";
 
@@ -57,7 +57,10 @@ function clientConfig() {
   // libwebsockets verifies DNS SANs only: an IP SAN is rejected with X509_V_ERR_HOSTNAME_MISMATCH.
   ServiceHostnames.messaging = `wss://localhost:${TLS_PORT}/lobby/notifications`;
   let toggles: Record<string, unknown> = {};
-  try { toggles = JSON.parse(readFileSync(join(DATA_DIR, "feature-toggles.json"), "utf8")); } catch {}
+  // Host override first; else the 54 toggles the live 2.0.4 services sent (names and "true"/"false" strings
+  // only). Without any, the client logs "feature toggles were not ready" and disables gameplay features.
+  try { toggles = JSON.parse(readFileSync(join(DATA_DIR, "feature-toggles.json"), "utf8")); }
+  catch { try { toggles = JSON.parse(readFileSync(new URL("../data/feature-toggles-204.json", import.meta.url), "utf8")); } catch {} }
   const etag = `local-${Bun.hash(JSON.stringify(toggles)).toString(16)}`;
   return json({
     ClientVersions: [CLIENT_BUILD, "*"], ServiceHostnames, FeatureToggles: toggles, PlaytestEnabled: false, PlaytestWindows: [],
@@ -137,15 +140,61 @@ export function handleServices(c: Ctx): Response | null {
   // ---- client configuration & content ----
   if (path === "/configuration/public" || path === "/configuration/client" || path.startsWith("/client-config/")) return clientConfig();
   if (path.startsWith("/content-service/") || path === "/content/manifest" || path === "/content-manifest") {
-    // The client always asks for nonEnabledOnly=true, and LokiAssetManager bypasses the AssetManager
-    // directory scan, so this manifest is the client's only roster source. Never send an empty one.
-    return json(contentManifest());
+    // Retail (capture 2026-01-04) answers nonEnabledOnly=true with ONLY the restricted assets —
+    // Heroes {} and 132 entries whose Status is hidden / ownedonly / disabled. Nothing is
+    // restricted locally, so the honest answer is the empty one.
+    return json(c.url.searchParams.get("nonEnabledOnly") === "true" ? nonEnabledManifest() : contentManifest());
   }
+  // retail: {"currentTime":"2026-01-04T03:01:51.423Z"} — ours fell through to the generic
+  // paged fallback and answered {data:[],paging:{}}, which carries no clock at all.
+  if (path === "/basic/v1/public/misc/time" || path.endsWith("/misc/time")) return json({ currentTime: nowIso() });
   if (path.startsWith("/postauth/")) return json({ NeedsJWTRefresh: false });
   if (path.startsWith("/behavior/")) return json({ allowed: true, banned: false, bans: [], PenaltyRemainingSeconds: 0 });
 
   if (!u) return null;
   const uid = u.userId;
+
+  // ---- shapes verified against a retail capture (2026-01-04, live 2.0.4 services) ----
+  // The catch-alls below used to answer several of these with {PlayerID, Offers, Entitlements,
+  // Version}, which has none of the keys the client reads. A missing key is not the same as an
+  // empty one: the client gets a structurally invalid payload and gives up on the whole screen.
+  // Values stay neutral — only the shape is reproduced.
+  if (path === "/storefront/battlepass/progressiontracks") return json({ Version: 1, ProgressionTracks: [] });
+  if (/^\/storefront\/(real\/)?offers\//.test(path)) {
+    return json({ Region: "local", NextRotation: new Date(Date.now() + 864e5).toISOString(),
+      FeaturedItemOffers: [], ItemOffers: [], RotatingOffers: [], TypeOffers: [] });
+  }
+  if (path.startsWith("/storefront/wallet/")) {
+    return json({ Balances: { INV: 0, HET: 0, TP: 0, CRED: 0, HERO: 0, SHARD: 0, VP: 0 } });
+  }
+  if (path.endsWith("/tracks/rewards")) return json({ TrackIDToClaimableRewards: {} });
+  if (path.startsWith("/progression/") && path.endsWith("/tracks")) return json({ ID: uid, Progress: [] });
+  if (path.includes("/login/rewards/checkin")) {
+    // Retail shape (capture 2026-01-04). The types matter: HeroMastery, EventProgression and
+    // LoginReward are ARRAYS while Matches, MissionInfo, AccountPass and HeroMasteryOBEvent are
+    // OBJECTS. Getting one wrong fails the whole struct:
+    //   LogJson: JsonValueToUProperty - Expecting JSON array
+    //   LogJson: JsonObjectToUStruct - Unable to import JSON value into property HeroMastery
+    // and the client drops the entire progression payload.
+    return json({
+      ID: uid, Version: 1,
+      Matches: {}, MissionInfo: { MissionData: [] },
+      HeroMastery: [], EventProgression: [], LoginReward: [],
+      AccountPass: { Level: 0, XP: 0, Cleared: false, UnclaimedRewards: {} },
+      HeroMasteryOBEvent: { Points: 0, ClaimedRewards: [] },
+    });
+  }
+  if (path.startsWith("/player-stats/")) return json({ ID: uid, Version: 1, StatsByQueue: {} });
+  if (path.endsWith("/rank") && path.startsWith("/mmr/")) {
+    return json({ ID: uid, Version: 1, QueueRankRating: {}, RewardsToClaim: {} });
+  }
+  if (path.startsWith("/match-history/")) return json({ ID: uid, Version: 1, Matches: [] });
+  if (path.startsWith("/referral/player/") && !path.endsWith("/points")) {
+    return json({ ID: uid, ReferrerCode: "", Progress: { PlayedGameV2: false, PlayedGameWithReferrer: false }, Referrals: {} });
+  }
+  if (path === "/mailbox/config/version") return json({ Version: 1, ETag: "local-mailbox-1" });
+  // retail lists the heroes you do NOT own but may play from the free rotation; locally you own all
+  if (path === "/inventory/free") return json({ AssetEntries: [], ETag: "local-free-0", Version: 1 });
 
   // ---- ownership: everything in your own catalog is unlocked ----
   if (path.startsWith("/inventory/") || path.startsWith("/platforminventory/")) return json(inventory(uid));
@@ -163,7 +212,7 @@ export function handleServices(c: Ctx): Response | null {
     if (method === "PUT" || method === "POST" || method === "PATCH") {
       const bundle = path.match(/\/cosmeticsbundle\/([^/]+)/);
       const chroma = path.match(/\/luxechromas\/([^/]+)/);
-      if (bundle) { const v = assetId(pick(body, "CosmeticsBundle", "CosmeticsAssetID", "Asset", "Value")); if (v) l.skins[decodeURIComponent(bundle[1])] = v; }
+      if (bundle) { const v = assetId(pick(body, "CosmeticsBundle", "CosmeticsAssetID", "Asset", "Value")); if (v) l.skins[decodeURIComponent(bundle[1]).toLowerCase()] = v; }  // keys match the lowercase catalog ids
       else if (chroma) { const v = assetId(pick(body, "LuxeSkinChroma", "Asset", "Value")); if (v) l.chromas[decodeURIComponent(chroma[1])] = v; }
       else {
         const em = pick(body, "EmoteIDs"); if (Array.isArray(em)) l.emotes = em.map(assetId).filter(Boolean);
@@ -187,6 +236,10 @@ export function handleServices(c: Ctx): Response | null {
   if (/^\/(progression|battlepass|armory|mailbox|mmr|player-stats|playerstats|match-history|matchhistory|referral|user-meta|usermeta|entitlement|redemption|redeem|discord-api)\//.test(path)) {
     logUnknown(c);
     if (path.startsWith("/discord-api/")) return json({ token_type: "Bearer", access_token: "", expires_in: 0, scope: "" });
+    // retail: {"ID","Version","ConfigVersion","Messages":{"<uuid>":{...}}} — Messages is a MAP,
+    // not a list. Answering with an array made the client reject the payload and retry: this
+    // single route accounted for 1035 of the unhandled calls in one session.
+    if (path.startsWith("/mailbox/players/")) return json({ ID: uid, Version: 1, ConfigVersion: 1, Messages: {} });
     if (path.startsWith("/mailbox/")) return json({ PlayerID: uid, Messages: [], Version: 1 });
     return json({ PlayerID: uid, ID: uid, Version: 1 });
   }

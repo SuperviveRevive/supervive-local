@@ -33,7 +33,7 @@ try {
   const mid = (await until(() => get(`/core-game/players/${login.j.userId}`, tok), (r) => !!r.j?.MatchID, 5000)).j.MatchID;
   t.ok("queue forms a match (1 human + 3 bots)", !!mid);
   const det = await get(`/core-game/matches/${mid}/details`);
-  t.ok("details carry the Teams roster the match server reads", det.j?.Teams?.length === 4 && det.j.Teams.flatMap((x: any) => x.Members).some((m: any) => m.UserId === login.j.userId && m.HeroId === "Hero:FireFox"));
+  t.ok("details carry the Teams roster the match server reads", det.j?.Teams?.length === 4 && det.j.Teams.flatMap((x: any) => x.Members).some((m: any) => m.UserId === login.j.userId && String(m.HeroId).toLowerCase() === "hero:firefox"));
   const live = await until(() => get(`/core-game/matches/${mid}`, tok), (r) => r.j?.State === "InProgress", 20000);
   t.eq("the match server picks the allocation up from its heartbeat and reports ready", live.j?.State, "InProgress");
   t.eq("players get the match server address", live.j?.ConnectionDetails?.address, `127.0.0.1:${UDP}`);

@@ -459,7 +459,22 @@ export function handlePlay(c: Ctx): Response | null {
     return json({ assignment: m && m.state !== "Complete" ? { matchId: m.id, queue: m.queue.id, map: m.queue.map, mode: m.queue.alias } : null });
   }
 
-  if (path === "/regions") return json({ Regions: [{ Name: REGION, Addr: PUBLIC_HOST, Port: MATCH_PORT, CanExclude: false, Routes: {} }] });
+  // retail answers /core-game/regions with {ETag, Regions:[{Name, CanExclude, MatchProvider,
+  // Routes:{default:{Enabled, IsAccelerator, Host, Port, PingHost, PingPort, RequiresToken}},
+  // Addr, Port}] } (capture 2026-01-04). The short form below had no ETag and no Routes.
+  if (path === "/regions" || path === "/core-game/regions") {
+    const route = {
+      Enabled: true, IsAccelerator: false, Host: PUBLIC_HOST, Port: MATCH_PORT,
+      PingHost: PUBLIC_HOST, PingPort: MATCH_PORT, RequiresToken: false,
+    };
+    return json({
+      ETag: `local-${REGION}-${MATCH_PORT}`,
+      Regions: [{
+        Name: REGION, CanExclude: false, MatchProvider: "local",
+        Routes: { default: route }, Addr: PUBLIC_HOST, Port: MATCH_PORT,
+      }],
+    });
+  }
 
   const u = c.user;
   const isParty = path.startsWith("/party/");

@@ -7,9 +7,10 @@
  * client handles are captured (see tools/gen-loki-layout.ts report).
  */
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 const enumsFile = JSON.parse(
-  readFileSync(new URL("./data/usmap-enums-204.json", import.meta.url).pathname, "utf8"),
+  readFileSync(fileURLToPath(new URL("./data/usmap-enums-204.json", import.meta.url)), "utf8"),
 ) as { enums: Record<string, Record<string, number>> };
 
 function enumValues(name: string): Record<string, number> {

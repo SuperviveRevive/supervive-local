@@ -1,0 +1,22 @@
+# never into the image: local state, secrets, game-derived data
+local-data/
+**/generated/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.usmap
+*.pak
+*.utoc
+*.ucas
+*.sig
+*.uasset
+*.umap
+*.exe
+*.dll
+*.zip
+.git/
+node_modules/
+*.log
