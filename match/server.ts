@@ -19,6 +19,11 @@ import {
 import { NetClassLayout, writePropValue, type NetField } from "./netlayout.ts";
 import { heroBlueprint, PLAYER_STATE_BP, PLAYER_CONTROLLER_BP } from "./heroes.ts";
 const heroPackageGuid = (i: number) => GUID.HeroBase + BigInt(i) * 4n;
+/** The hero blueprint's UClass (BP_HERO_X_C, outer = its package), for class-typed props: PS.HeroClass, ScoreboardRow.HeroClass. */
+const heroClassGuid = (i: number) => 0xf001n + BigInt(i) * 2n;
+/** PS/row HeroClass: without it the HUD team panel has no hero, so every row shows the default portrait and the fallback
+ *  name "LokiPlayerName". LOKI_REP_HEROCLASS=0 turns it off. */
+const REP_HEROCLASS = process.env.LOKI_REP_HEROCLASS !== "0";
 const heroCdoGuid = (i: number) => GUID.HeroBase + BigInt(i) * 4n + 2n;
 import { MatchWorld, type Combatant, type MatchEvent, type MatchRules } from "./match.ts";
 import { loadServerConfig, type ServerConfig } from "./config.ts";
@@ -1999,6 +2004,7 @@ export class UEGameServer {
     const hero = heroBlueprint(player.heroId);
     add(heroPackageGuid(hero.index), hero.pkg, 0n, false);
     add(heroCdoGuid(hero.index), `Default__${hero.cls}`, heroPackageGuid(hero.index), false);
+    if (REP_HEROCLASS) add(heroClassGuid(hero.index), hero.cls, heroPackageGuid(hero.index), false);
     if (REP_TEAMS) {
       add(GUID_TEAM_PKG, TEAM_BP.pkg, 0n, false);
       add(GUID_TEAM_CDO, `Default__${TEAM_BP.cls}`, GUID_TEAM_PKG, false);
@@ -2081,6 +2087,7 @@ export class UEGameServer {
     const u32 = (v: number) => (w: BitWriter) => w.uint32(v >>> 0);
     const values: Array<[NetField | null, (w: BitWriter) => void]> = [
       rawField(17, "bIsAlive", (w) => w.bit(p.alive)),
+      ...(REP_HEROCLASS ? [[this.handleFor(C, "HeroClass"), (w: BitWriter) => writeNetGuid(w, heroClassGuid(heroBlueprint(p.heroId).index))] as [NetField | null, (w: BitWriter) => void]] : []),
       rawField(22, "Level", u32(1)),
       rawField(23, "Knocks", u32(p.kills | 0)),
       rawField(25, "Assists", u32(p.assists | 0)),
@@ -3768,6 +3775,7 @@ export class UEGameServer {
         this.val(C, "bIsABot", player.isBot),
         this.val(C, "StartTime", 0),
         this.val(C, "PlayerNamePrivate", player.name),
+        ...(REP_HEROCLASS ? [this.val(C, "HeroClass", heroClassGuid(hero.index)), this.val(C, "PlatformPlayerID", player.id)] : []),
       ];
       if (REP_PS_LOKI) entries.push(
         this.val(C, "ParticipantMatchStartDetails.ID", player.id),
