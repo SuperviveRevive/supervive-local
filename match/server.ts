@@ -1254,12 +1254,60 @@ export class UEGameServer {
       for (const g of opts.mustBeMapped) writeNetGuid(payload, g);
     }
     body(payload);
+    // over-MTU bunch (e.g. the end-of-match stats RPC with a full lobby): the client drops it as "Malformed_Packet:
+    // bytes > max MTU" and the resends jam the reliable channel, so split it into UE partials
+    if (payload.bits > RETAIL_PIECE_BITS && process.env.LOKI_SPLIT_BUNCHES !== "0") {
+      this.sendSplitBunch(conn, opts, body);
+      return new Uint8Array(0);
+    }
     bunch.data = payload.buffer();
     bunch.bits = payload.bits;
     if (conn.txLogged++ < 60) this.log(`[ue] tx ch=${opts.ch} seq=${bunch.chSequence} rel=${bunch.bReliable ? 1 : 0} open=${bunch.bOpen ? 1 : 0} close=${bunch.bClose ? 1 : 0} bits=${bunch.bits} outSeq=${conn.seqOut} ack=${conn.seqIn}`);
     if (conn.batch) { this.batchBunch(conn, bunch); return new Uint8Array(0); }
     writeBunch(bunch, w, conn.wire === "real");
     return this.endPacket(conn, w, bunch.bReliable ? [bunch] : undefined);
+  }
+
+  /** A logical bunch too big for one packet, as UE partials: export-only pieces first, then the data (must-be-mapped
+   *  list + body) in byte-aligned slices (the last may be ragged). bOpen on the first piece, bClose on the last. */
+  private sendSplitBunch(conn: UEConn, opts: { ch: number; open?: boolean; close?: boolean; reliable?: boolean; nameIndex?: number;
+    exports?: GuidExport[]; mustBeMapped?: bigint[] }, body: (w: BitWriter) => void) {
+    const pieces: Array<{ exp: boolean; must: boolean; data: Uint8Array; bits: number }> = [];
+    if (opts.exports?.length) {
+      const ex = new BitWriter(4096);
+      writeNetGuidExportSection(ex, opts.exports);
+      pieces.push({ exp: true, must: false, data: ex.buffer(), bits: ex.bits });
+    }
+    const d = new BitWriter(8192);
+    if (opts.mustBeMapped?.length) { d.uint16(opts.mustBeMapped.length); for (const g of opts.mustBeMapped) writeNetGuid(d, g); }
+    body(d);
+    const data = d.buffer(), total = d.bits, step = RETAIL_PIECE_BITS - (RETAIL_PIECE_BITS % 8);
+    for (let off = 0, first = true; off < total; first = false) {
+      const n = Math.min(step, total - off);
+      pieces.push({ exp: false, must: first && !!opts.mustBeMapped?.length, data: sliceBits(data, off, n), bits: n });
+      off += n;
+    }
+    pieces.forEach((pc, i) => {
+      const w = this.beginPacket(conn);
+      const bunch = newBunch();
+      bunch.chIndex = opts.ch;
+      bunch.bOpen = !!opts.open && i === 0;
+      bunch.bClose = !!opts.close && i === pieces.length - 1;
+      bunch.closeReason = DESTROYED;
+      bunch.bReliable = opts.reliable !== false;
+      bunch.chNameIndex = opts.nameIndex ?? EChannelName.Actor;
+      bunch.bHasPackageMapExports = pc.exp;
+      bunch.bHasMustBeMappedGUIDs = pc.must;
+      bunch.bPartial = true;
+      bunch.bPartialInitial = i === 0;
+      bunch.bPartialFinal = i === pieces.length - 1;
+      if (bunch.bReliable) bunch.chSequence = conn.nextReliable(opts.ch);
+      bunch.data = pc.data; bunch.bits = pc.bits;
+      if (conn.batch) { this.batchBunch(conn, bunch); return; }
+      writeBunch(bunch, w, conn.wire === "real");
+      this.endPacket(conn, w, bunch.bReliable ? [bunch] : undefined);
+    });
+    this.log(`[ue] split bunch ch=${opts.ch} -> ${pieces.length} partials (${total} data bits)`);
   }
 
   /** Appends one bunch to the connection's open coalescing packet, flushing first if it would not fit. */
