@@ -320,6 +320,8 @@ export class MatchWorld {
    *  too because the client now draws the circle (LOKI_ZONE_HITS_HUMANS=0 keeps them immune). */
   /** BR elimination order: team -> ms its last member died (placement = 1 + teams that outlasted it). */
   private teamOutAt = new Map<number, number>();
+  /** humans who left a started match: kept for the result rows (rewards) and the end-of-match scoreboard */
+  private departed = new Map<string, Combatant>();
   private humansOutAt = 0;
   zoneOverride: (() => { radius: number; centerX: number; centerY: number; dps: number } | null) | null = null;
 
@@ -456,6 +458,15 @@ export class MatchWorld {
   }
 
   removePlayer(id: string) {
+    const c = this.combatants.get(id);
+    // A human who leaves a started match (died and went back to the lobby, quit, crashed) keeps a result row, so the
+    // backend still pays their rewards; leaving alive counts as being out at that moment.
+    if (c && !c.isBot && this.started && !this.endedAtMs) {
+      c.alive = false;
+      this.departed.set(id, c);
+      if (this.rules.respawnMs < 0 && !this.rules.roundsToWin && !this.teamOutAt.has(c.team)
+        && !Array.from(this.combatants.values()).some((o) => o !== c && o.team === c.team && o.alive)) this.teamOutAt.set(c.team, this.now());
+    }
     if (!this.combatants.delete(id)) return;
     this.emit({ t: this.now(), type: "player_left", id });
     this.checkWin("player_left");
@@ -746,7 +757,7 @@ export class MatchWorld {
   teamPlacement(team: number): number {
     if (this.winner === team) return 1;
     const out = this.teamOutAt.get(team);
-    const teams = new Set(Array.from(this.combatants.values()).map((c) => c.team));
+    const teams = new Set([...this.combatants.values(), ...this.departed.values()].map((c) => c.team));
     let better = 0;
     for (const t of teams) {
       if (t === team) continue;
@@ -1364,8 +1375,14 @@ export class MatchWorld {
     };
   }
 
+  /** Every combatant (bots included, departed humans kept) for the end-of-match stats RPC. */
+  scoreboard() {
+    return [...this.combatants.values(), ...[...this.departed.values()].filter((d) => !this.combatants.has(d.id))]
+      .map((c) => ({ id: c.id, kills: c.kills, damageDealt: Math.round(c.damageDealt), healing: 0, damageTaken: Math.round(c.damageTaken) }));
+  }
+
   get result() {
-    const rows = Array.from(this.combatants.values())
+    const rows = [...this.combatants.values(), ...[...this.departed.values()].filter((d) => !this.combatants.has(d.id))]
       .sort((a, b) => (b.score - a.score) || (b.kills - a.kills) || (a.deaths - b.deaths));
     return {
       matchId: this.matchId,

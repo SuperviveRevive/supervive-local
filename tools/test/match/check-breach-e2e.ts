@@ -32,6 +32,8 @@ process.env.LOKI_MATCH_COUNTDOWN_MS ??= "2000";
 process.env.LOKI_BOT_GRACE_MS ??= "600000"; // bots stay passive: the humans do the killing
 process.env.LOKI_BREACH_BOT_GRACE_MS ??= "600000"; // plain Breach has no aggro timer by default; hold the bots back here
 process.env.LOKI_CAPTURE ??= "0";
+process.env.LOKI_END_DISCONNECT_MS ??= "1500"; // retail ~21 s; shortened so the gate stays quick
+process.env.LOKI_END_DELAY_MS ??= "2500";
 
 let failed = 0, passed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -264,6 +266,12 @@ try {
   check("end screen sent", logs.some((l) => /end screen winner=0/.test(l)));
   const t0 = Date.now(); while (!completes.length && Date.now() - t0 < 20_000) await Bun.sleep(200);
   check("match result posted to backend", completes.length > 0, completes[0] ? JSON.stringify(completes[0]).slice(0, 160) : "none");
+  const stats = logs.filter((l) => /\[match\] end stats -> /.test(l));
+  check("end-of-match stats RPC sent to both humans", HUMANS.every((h) => stats.some((l) => l.includes(`-> ${h.id}`))), stats.join(" | "));
+  const board = S.match.scoreboard();
+  check("end stats cover bots too (scoreboard rows)", board.length >= BOTS + 2 && board.some((r: any) => r.id.startsWith("bot")), `${board.length} rows`);
+  const disc = (c: WireClient, pl: any) => c.rpcs.some((r) => r.ch === pl.channel && r.idx === Gas.PC.ClientPlatformDisconnect);
+  check("ClientPlatformDisconnect(true) reached both clients before the backend complete", disc(A, pa) && disc(B, pb));
   void hpSeen;
 } catch (err) {
   check("e2e ran", false, err instanceof Error ? err.stack ?? err.message : String(err));

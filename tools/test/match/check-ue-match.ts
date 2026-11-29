@@ -197,4 +197,24 @@ console.log("UE match simulation: bot fill, teams, movement, abilities, combat, 
   assert.equal(h.w.getSnapshot().roundPhaseCode, 7, "playing = Combat");
 }
 
+// departed humans keep their result row (rewards) and a placement; the scoreboard keeps bots
+{
+  const h = harness({ minPlayers: 1, botCount: 3, maxPlayers: 4, respawnMs: -1, countdownMs: 0 });
+  h.w.addPlayer("leaver", "Leaver", { heroId: "Hero:Huntress" });
+  h.w.addPlayer("stayer", "Stayer", { heroId: "Hero:Huntress" });
+  h.w.forceStart();
+  h.advance(500);
+  h.w.removePlayer("leaver");
+  const row = h.w.result.results.find((r: any) => r.userId === "leaver");
+  assert.ok(row, "a human who left a started match still has a result row");
+  assert.equal(row.won, false, "the leaver did not win");
+  const lt = (h.w as any).departed.get("leaver").team;
+  assert.ok(h.w.teamPlacement(lt) >= 2, `the leaver's team places below the teams still alive (got ${h.w.teamPlacement(lt)})`);
+  assert.ok(h.w.scoreboard().some((r: any) => r.id === "leaver") && h.w.scoreboard().some((r: any) => r.id.startsWith("bot")), "scoreboard keeps the leaver and the bots");
+  const pre = harness({ minPlayers: 2, botCount: 0, maxPlayers: 4 });
+  pre.w.addPlayer("lobbyleaver", "L", {});
+  pre.w.removePlayer("lobbyleaver");
+  assert.ok(!pre.w.result.results.some((r: any) => r.userId === "lobbyleaver"), "leaving before the start leaves no row");
+}
+
 console.log("UE match usmap tables + round lifecycle pass");

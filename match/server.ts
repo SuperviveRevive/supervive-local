@@ -728,7 +728,32 @@ export class UEGameServer {
       // Retail end (flow 7038 780.40): GameState bGetPreventWeaponFire 1 + WinningTeam/WinningPawn, PlayerState
       // BattleRoyalePlayerPhase PostGame (4), bGetPreventMovement 1 ten seconds later, the client leaves ~20 s after.
       this.sendMatchEnd(event.winner);
-      setTimeout(() => void this.postMatchResult(), Number(process.env.LOKI_END_DELAY_MS || 15_000));
+      // Retail: end props -> end stats ~0.5 s later -> ClientPlatformDisconnect(true) ~21 s later, so the victory /
+      // placement screen runs ~21 s. The backend's complete is what pulls the client to the lobby, so it goes after.
+      // Capture id + world now: the last human usually leaves inside the delay, and a reset world would post the
+      // wrong match id with an empty result.
+      const endKey = this.currentMatchId || this.match.matchId, endWorld = this.match;
+      setTimeout(() => void this.postMatchResult(endKey, endWorld), Number(process.env.LOKI_END_DELAY_MS || 22_000));
+    }
+    if (event.type === "kill" && this.match.rules.respawnMs < 0 && !this.match.rules.roundsToWin && process.env.LOKI_ELIM_POSTGAME !== "0") {
+      // Elimination: once a human's whole team is out, move them to PostGame (placement screen + stats) while the
+      // match goes on. The last-human case also ends the match (match.ts humans_out), which repeats this harmlessly.
+      const v = this.playerById(event.victim);
+      if (v && !v.isBot) {
+        const world = this.match;
+        setTimeout(() => {
+          if (world !== this.match || !world.isStarted) return;
+          if (world.all().some((c) => c.team === v.team && c.alive)) return;
+          for (const h of this.players.values()) {
+            if (h.isBot || h.team !== v.team) continue;
+            const conn = this.conns.get(h.connKey);
+            if (conn?.state !== "joined") continue;
+            this.sendPsProps(conn, h, [this.val(SV_CLASS.playerState, "BattleRoyalePlayerPhase", 4)]);
+            this.sendEndStats(conn, world);
+            this.log(`[match] ${h.id} team ${v.team} eliminated -> PostGame`);
+          }
+        }, 100);
+      }
     }
   }
 
@@ -745,7 +770,45 @@ export class UEGameServer {
       for (const p of this.players.values()) if (p.connKey === this.key(conn.addr)) this.sendPsProps(conn, p, [this.val(P, "BattleRoyalePlayerPhase", 4)]);
       setTimeout(() => { if (this.conns.has(this.key(conn.addr))) this.sendGsProps(conn, [this.val(G, "bGetPreventMovement", true)]); }, 10_000);
     }
+    const world = this.match;
+    setTimeout(() => {
+      for (const conn of this.conns.values()) if (conn.state === "joined") this.sendEndStats(conn, world);
+    }, Number(process.env.LOKI_END_STATS_MS || 500));
+    setTimeout(() => {
+      for (const conn of this.conns.values()) {
+        if (conn.state !== "joined") continue;
+        for (const p of this.players.values()) if (p.connKey === this.key(conn.addr))
+          this.sendPcRpc(conn, p, "ClientPlatformDisconnect(true)", Gas.PC.ClientPlatformDisconnect, (w) => w.bit(true));
+      }
+    }, Number(process.env.LOKI_END_DISCONNECT_MS || 21_000));
     this.log(`[match] end screen winner=${winner}`);
+  }
+
+  /** End-of-match stats (scoreboard tabs): Comp_PlayerController_Stats RPC field 3 (bound 4), reliable, on the owner's
+   *  PC channel. Param: [1][uint16 ncat], then per category [FString stat][uint16 n] + n x [FString playerId][float],
+   *  rows sorted descending; ids are the roster ids (ParticipantMatchStartDetails.ID: user id, bot id). */
+  private sendEndStats(conn: UEConn, world: MatchWorld) {
+    if (process.env.LOKI_END_STATS === "0") return;
+    const owner = [...this.players.values()].find((p) => !p.isBot && p.connKey === this.key(conn.addr));
+    if (!owner) return;
+    const rows = world.scoreboard();
+    const cats: Array<[string, (r: (typeof rows)[number]) => number]> = [
+      ["knocks", (r) => r.kills], ["hero_damage", (r) => r.damageDealt], ["hero_healing", (r) => r.healing], ["damage_taken", (r) => r.damageTaken],
+    ];
+    const pay = new BitWriter(8192);
+    pay.bit(true); pay.uint16(cats.length);
+    for (const [name, get] of cats) {
+      const list = rows.map((r) => [r.id, get(r)] as const).sort((a, b) => b[1] - a[1]);
+      pay.fstring(name); pay.uint16(list.length);
+      for (const [pid, v] of list) { pay.fstring(pid); pay.float(v); }
+    }
+    const guid = 0xa9000n + BigInt(this.statsOrdinal(owner)) * 4n;
+    const exports: GuidExport[] = [];
+    if (!conn.exportedGuids.has(guid)) { conn.exportedGuids.add(guid); exports.push({ guid, path: "Comp_PlayerController_Stats", outer: owner.pcGuid, noLoad: true }); }
+    const f = Gas.field(3, 4, pay);
+    this.sendBunch(conn, (w) => this.writeStableBlock(w, guid, false, f),
+      { ch: owner.channel, reliable: true, nameIndex: EChannelName.Actor, exports: exports.length ? exports : undefined });
+    this.log(`[match] end stats -> ${owner.id} rows=${rows.length} bits=${pay.bits}`);
   }
 
   private syncMatchState() {
@@ -787,11 +850,10 @@ export class UEGameServer {
     }
   }
 
-  private async postMatchResult() {
-    const key = this.currentMatchId || this.match.matchId;
+  private async postMatchResult(key = this.currentMatchId || this.match.matchId, world: MatchWorld = this.match) {
     if (!this.config.autoComplete || !key || this.postedResults.has(key)) return;
     this.postedResults.add(key);
-    const result = this.match.result;
+    const result = world.result;
     try {
       const res = await fetch(`${this.options.backendUrl}/core-game/matches/${encodeURIComponent(key)}/complete`, {
         method: "POST",

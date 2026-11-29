@@ -62,7 +62,7 @@ export const ASC = {
   ClientActivateCorrectedAbility: 52, ClientBroadcastPreInterruptSpell: 53, ClientClearBufferedSpell: 54, ClientStartBufferedSpell: 55,
   ServerSendReactivationEvent: 56, ServerSetBufferedSpell: 57, ServerSetDerivedPredictionKeys: 58,
 } as const;
-export const PC = { ClientNotifyDamageDealt: 116, ClientNotifyDamageTaken: 117 } as const;
+export const PC = { ClientNotifyDamageDealt: 116, ClientNotifyDamageTaken: 117, ClientPlatformDisconnect: 123 } as const;
 export const GS = { MulticastPlayerKilled: 61 } as const;
 
 // ------------------------------------------------------------------ bit primitives
