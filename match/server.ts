@@ -2078,7 +2078,13 @@ export class UEGameServer {
     //    selector's MyAbilitySystem (OnAvatarSet) — an instance arriving before it has no avatar.
     if (GAS_ACTOR_INFO) {
       const ai = new BitWriter(192);
-      this.propPayload(ai, [rawField(7, "OwnerActor", (w) => writeNetGuid(w, carrierGuid(ord))), rawField(8, "AvatarActor", (w) => writeNetGuid(w, p.actorGuid))]);
+      // h4 SpawnedAttributes [AttributeSet, AttributeSetHealth]: retail's carrier ASC opens with it. Without it the owner's
+      // ASC never registers the health set, so the local HUD health bar never moves (other heroes' overhead bars read the
+      // set directly and do). LOKI_ASC_SPAWNED_ATTRS=0 drops it.
+      const spawned: Array<[NetField, (w: BitWriter) => void]> = process.env.LOKI_ASC_SPAWNED_ATTRS === "0" ? [] : [rawField(4, "SpawnedAttributes", (w) => {
+        w.uint16(2); w.packed32(1); writeNetGuid(w, carrierGuid(ord) + 2n); w.packed32(2); writeNetGuid(w, carrierGuid(ord) + 4n); w.packed32(0);
+      })];
+      this.propPayload(ai, [...spawned, rawField(7, "OwnerActor", (w) => writeNetGuid(w, carrierGuid(ord))), rawField(8, "AvatarActor", (w) => writeNetGuid(w, p.actorGuid))]);
       this.sendBunch(conn, (w) => this.writeStableBlock(w, asc, true, ai),
         { ch, reliable: true, nameIndex: EChannelName.Actor, exports: [{ guid: asc, path: "AbilitySystemComponent", outer: carrierGuid(ord), noLoad: true }] });
     }
