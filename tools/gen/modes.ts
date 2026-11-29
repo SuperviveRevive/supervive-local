@@ -36,8 +36,11 @@ export function seedQueues(aliases: Alias[], catalog: Catalog): QueueDef[] {
     const solo = /Solo|Practice|Training|Tutorial/i.test(a.name);
     const duo = /Duo/i.test(a.name);
     const teamSize = solo ? 1 : duo ? 2 : 4;
+    const id = a.name.replace(/GameMode$/, "").replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase();
+    // two INI aliases can collapse to one id (e.g. a "...GameMode" and a bare alias): keep the first (issue #3)
+    if (queues.some((q) => q.id === id)) continue;
     queues.push({
-      id: a.name.replace(/GameMode$/, "").replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase(),
+      id,
       name: a.name.replace(/GameMode$/, "").replace(/([a-z])([A-Z])/g, "$1 $2"),
       alias: a.name, map: best.map, teamSize, teams: solo ? 1 : 2, maxPartySize: teamSize, botFill: true,
     });

@@ -106,12 +106,17 @@ for (const [k, kind] of [["domination", "capture"], ["battlefield", "conquest"]]
 
 // 5. Prisma bank: prisma is banked into team scores and the match ends on the bank limit.
 {
-  const g = world("prisma_bank");
+  // the bank-limit path at a reachable limit (the cooked 500 is checked on the clock below)
+  const g = world("prisma_bank", { rules: { objective: { ...MODE_PROFILES.prisma_bank!.rules.objective!, scoreLimit: 100 } } });
   g.run(MODE_PROFILES.prisma_bank!.rules.durationMs! + 5000);
   const s = g.w.getSnapshot();
   ok(g.obj("banked").length > 10, `bank: banked ${g.obj("banked").length} times`);
   ok(s.endReason === "bank_score", `bank: ends on bank score (${s.endReason})`);
   ok(Object.keys(s.teamScores || {}).length === 4, "bank: four teams scored");
+  const c = world("prisma_bank");
+  c.run(MODE_PROFILES.prisma_bank!.rules.durationMs! + (MODE_PROFILES.prisma_bank!.rules.countdownMs ?? 0) + 5000);
+  const cs = c.w.getSnapshot();
+  ok(MODE_PROFILES.prisma_bank!.teamScoreToWin === 500 && !!cs.endReason, `bank: cooked first-to-500 still ends (${cs.endReason})`);
 }
 
 // 6. Soccervive: pickups, tackles, goals; ends on goals.

@@ -79,7 +79,8 @@ deserialization errors, 0 asset-load failures, unhandled calls down from >1100 t
   SetNextSectionName / SetPlayRate` (per `netlayout.json`'s function list) — harmless.
 - RocketJumper: every input slot (3/4/5/15/6) reaches the server. Alchemist: only LMB/RMB were ever seen,
   but those matches predate the test protocol — **unconfirmed**, needs one controlled match on Breach.
-- `REVIVE_MATCH_PACKET_LOG` caps at 600 packets per direction — too short to capture key presses late in a match.
+- ~~`REVIVE_MATCH_PACKET_LOG` caps at 600 packets per direction~~ — fixed (#6): unlimited by default,
+  `REVIVE_MATCH_PACKET_LOG_MAX=<n>` caps it, and the log rolls per match id (`ue-<matchId>-<address>.jsonl`).
 - `assetId()` stores the pick as `Hero:rocketjumper` (mixed case) while the catalog is lowercase; harmless for
   `heroBlueprint()`, but `loadoutOf().skins[hero]` is case-sensitive.
 
@@ -98,6 +99,15 @@ Plus a full phase set (`FirstRoundLineup` 20, `Lineup` 6, `PostRound` 2, `Post` 
 0.1), an arena economy (`RoundWinBonus` 500, `RoundPlayedIncome` 900, `GoldPerRoundMap`, `LevelByRound`
 [1,3,5,6,7,8,9], `FreeArenaItems` = SmokeBomb) and `PlayerControllerClass = BP_LokiPlayerController_LastMan_C`,
 for which `ModeProfile` has no slot. The same pass can be run on the other 11 guessed modes.
+
+**Resolved (#7):** that pass was run on all 12 game-mode CDOs. Eleven profiles are now `evidence: "asset"` and
+carry their cooked values verbatim in `ModeProfile.cooked`; every value with a sim equivalent in the same units is
+applied (arena: first to 5, 95 s rounds, 20 s first lineup, 2 + 6 s between rounds, 14 per team), and each
+profile's `notes` names what was *not* applied and why (economy, revives, or scores our sim counts differently —
+e.g. Tournament's 3 lives vs `TeamScoreToWin` 999999). `IntermissionTime` 120 s is the post-match wait, not the
+gap between rounds. `ModeProfile.playerController` now exists and is filled from the CDO, but is only spawned with
+`LOKI_MODE_PC=1`: a mode's PlayerController subclass can add net functions, which would shift the PC RPC indices the
+server hard-codes. `BP_GameMode_BasicTraining` overrides nothing, so `training` alone stays `guess`.
 
 ## 6. How to run on Linux
 

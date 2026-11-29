@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
  * dumped via `LokiParse allpkgs` from the non-zero .ucas payloads):
  *  - data/204/usmap-enums-204.json   (ELokiGameModeType, ERoundPhase, ...)
  *  - data/204/all-packages-204.txt   (per-mode GameState/GameMode BP classes)
- *  - data/204/catalog-204.json       (real map asset paths, 116 maps)
+ *  - data/204/catalog-204.json       (real map asset paths: 116 incl. sub-levels; a setup listing gives ~65 top-level levels, docs/SETUP.md)
  *
  * Enum values are verified at load: if the usmap ever changes, fail fast
  * instead of sending a wrong wire value.
@@ -162,12 +162,18 @@ export function resolveMode(gameMode: string, mapName: string): ModeInfo {
 // the Breach battle royale path is byte-for-byte what it was. Every profile carries an evidence grade:
 //   "retail"  = backed by recorded retail match traffic flows (only FFA: flows 7027/7547/7912) or the reference's
 //               retail-pcap-derived notes
-//   "asset"   = class/map paths verified in data/204/all-packages-204.txt + usmap, rules guessed
-//   "guess"   = rule numbers are ours (no cooked CDO values: the BP defaults are in .uasset payloads
-//               we cannot export yet, see AGENTS.md lane 2)
+//   "asset"   = class/map paths verified in data/204/all-packages-204.txt + usmap, and (issue #7) every number
+//               that has a sim equivalent taken from the game mode's cooked class defaults (Default__BP_*GameMode*_C,
+//               dumped from the 2.0.4 paks with CUE4Parse + usmap). BP defaults only: a map or the allocation
+//               could still override them, so this is "asset", never "retail". Values with no sim equivalent (or
+//               whose units our sim does not share) are kept verbatim in `cooked` instead of being applied.
+//   "guess"   = rule numbers are ours
 // Kill switch: LOKI_MODES=0 → no profile applies anywhere (pre-2026-11-25 behaviour).
 
 import type { MatchRules } from "./match.ts";
+
+const PC_ROOT = "/Game/Loki/Core/Player/Controller";
+const pcOf = (dir: string, name: string) => ({ pkg: `${dir}/${name}`, cls: `${name}_C` });
 
 export interface ModeProfile {
   key: string;
@@ -186,6 +192,12 @@ export interface ModeProfile {
   toggles: "breach" | "ffa";
   /** spawn archetype overrides (asset paths); unset = BP_LokiPlayerState / BP_LokiGameHUD. */
   playerState?: { pkg: string; cls: string };
+  /** The mode's own PlayerControllerClass (cooked CDO). Recorded always, spawned only with LOKI_MODE_PC=1: a PC
+   *  subclass can add net functions, which would shift the PC RPC indices the server hard-codes (116/117/123/125…),
+   *  and those tables are only verified for BP_LokiPlayerController_C. */
+  playerController?: { pkg: string; cls: string };
+  /** Cooked class-default values kept verbatim (issue #7) — the ones not applied to `rules` are listed in `notes`. */
+  cooked?: Record<string, number | string | boolean | number[]>;
   hud?: string;
   /** GameState CurrentPhase at the open when there is no drop (retail FFA flow 7027 opens at 7 = EGP_Combat). */
   initialPhase?: number;
@@ -203,7 +215,7 @@ export const MODE_PROFILES: Record<string, ModeProfile> = {
     // flows 7027/7547/7912: BP_LokiPlayerState_FFA_C (adds no net fields over BP_LokiPlayerState_C), BP_FFAHUD,
     // no DropPlane components, no Comp_GameState_Train, BP_FFAPlayerRespawnComponent, respawn gap 1.7–10 s,
     // GE_FFA_SpawnInvuln 10 s, GE_FFA_KnockCausesDeath (a sim kill is already a death), BP_DeathCircle_FFA.
-    playerState: { pkg: "/Game/Loki/Core/GameModes/FFA/BP_LokiPlayerState_FFA", cls: "BP_LokiPlayerState_FFA_C" },
+    playerState: pcOf(`${GM_ROOT}/FFA`, "BP_LokiPlayerState_FFA"),
     hud: "/Game/Loki/Core/GameModes/FFA/BP_FFAHUD",
     rules: {
       mode: "ffa", soloTeams: true, endOnLastTeam: false, respawnMs: 5000, spawnInvulnMs: 10_000,
@@ -227,96 +239,133 @@ export const MODE_PROFILES: Record<string, ModeProfile> = {
     notes: "Breach BR rules, 16 teams of 2 (catalog duos queue)",
   },
   turbobr: {
-    key: "turbobr", evidence: "guess", drop: true, trains: true, maxPlayersPerTeam: 3, toggles: "breach",
-    rules: { mode: "battle_royale", durationMs: 12 * 60_000,
+    key: "turbobr", evidence: "asset", drop: true, trains: true, maxPlayersPerTeam: 3, toggles: "breach",
+    cooked: { NumTeams: 4, MaxPlayersPerTeam: 3, ExperienceScale: 2, GoldScale: 2, XPBonusRate: 3, MaxXPBonus: 5,
+      PlayerStateClass: "BP_LokiPlayerState_TurboBR_C" },
+    rules: { mode: "battle_royale", maxPlayers: 12, botCount: 11, durationMs: 12 * 60_000,
       zone: { enabled: true, startRadius: 60000, endRadius: 2000, shrinkStartMs: 2 * 60_000, shrinkEndMs: 9 * 60_000, dps: 60 } as MatchRules["zone"] },
-    notes: "Breach BR with a faster storm (numbers ours); BP_LokiBattleRoyaleGameState_TurboBR",
+    notes: "CDO: 4 teams of 3 (applied: 12 players). Storm numbers and duration ours (BP_DeathCircle_Skylands_TurboBR not decoded); XP/Gold ×2 not applied",
   },
   arena: {
-    key: "arena", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 4, teamScoreToWin: 4, toggles: "breach",
+    key: "arena", evidence: "asset", drop: false, trains: false, maxPlayersPerTeam: 14, teamScoreToWin: 5, toggles: "breach",
     hud: "/Game/Loki/Core/GameModes/BP_LastManHUD",
-    rules: { mode: "rounds", teamCount: 2, maxPlayers: 8, botCount: 7, minPlayers: 1, roundsToWin: 4, roundIntermissionMs: 6000, roundDurationMs: 90_000,
-      respawnMs: -1, durationMs: 25 * 60_000, countdownMs: 5000, spawnRadius: 1500, zone: NO_ZONE, ...ROUND_BOTS },
-    notes: "LastMan rounds: team wipe wins a round, first to 4 (number ours); no in-round respawn",
+    playerController: pcOf(PC_ROOT, "BP_LokiPlayerController_LastMan"),
+    cooked: { TeamScoreToWin: 5, RoundDuration: 95, IntermissionTime: 120, MaxPlayersPerTeam: 14, LineupPhaseDuration: 6,
+      FirstRoundLineupPhaseDuration: 20, PostRoundPhaseDuration: 2, PostPhaseDuration: 30, SpawnSelectionPhaseDuration: 0.1,
+      SpawnRevealPhaseDuration: 0.1, RoundWinBonus: 500, RoundPlayedIncome: 900, GoldPerRoundMap: [1250, 500, 750, 750, 1000, 1000, 1000, 1000, 1000],
+      LevelByRound: [1, 3, 5, 6, 7, 8, 9], FreeArenaItems: "BP_ITEM_SmokeBomb", bAllowRevives: true, bUseArenaPreRoundWalls: true },
+    rules: { mode: "rounds", teamCount: 2, maxPlayers: 8, botCount: 7, minPlayers: 1, roundsToWin: 5, roundIntermissionMs: 8000, roundDurationMs: 95_000,
+      respawnMs: -1, durationMs: 25 * 60_000, countdownMs: 20_000, spawnRadius: 1500, zone: NO_ZONE, ...ROUND_BOTS },
+    notes: "LastMan rounds, team wipe wins a round. CDO applied: first to 5, 95 s rounds, 20 s first lineup, 2 s post-round + 6 s lineup between rounds (IntermissionTime 120 s is the post-match wait, not the round gap). Not applied: gold per round / round income / level by round (no economy in the sim), free SmokeBomb, revives, pre-round walls",
   },
   tournament: {
-    key: "tournament", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 1, teamScoreToWin: 3, toggles: "breach",
+    key: "tournament", evidence: "asset", drop: false, trains: false, maxPlayersPerTeam: 1, teamScoreToWin: 3, toggles: "breach",
     hud: "/Game/Loki/Core/GameModes/Tournament/BP_TournamentHUD",
-    rules: { mode: "rounds", soloTeams: true, maxPlayers: 8, botCount: 7, minPlayers: 1, roundsToWin: 3, roundIntermissionMs: 6000, roundDurationMs: 90_000,
-      respawnMs: -1, durationMs: 25 * 60_000, spawnRadius: 2500, zone: NO_ZONE, ...ROUND_BOTS },
-    notes: "8 solos, last one standing wins the round, first to 3 (bracket pairing not simulated)",
+    playerController: pcOf(`${GM_ROOT}/Tournament`, "BP_LokiPlayerController_Tournament"),
+    cooked: { NumTeams: 6, MaxPlayersPerTeam: 1, StartingScore: 3, TeamScoreToWin: 999999, RoundDuration: 90, LineupPhaseDuration: 16,
+      PostRoundPhaseDuration: 6, PostPhaseDuration: 40, SuddenDeathDuration: 15, CullWinnersDelay: 5, ExoticRoundChance: 0.05,
+      PlayerStateClass: "BP_LokiPlayerState_Tournament_C" },
+    rules: { mode: "rounds", soloTeams: true, maxPlayers: 6, botCount: 5, minPlayers: 1, roundsToWin: 3, roundIntermissionMs: 22_000, roundDurationMs: 90_000,
+      respawnMs: -1, durationMs: 25 * 60_000, countdownMs: 16_000, spawnRadius: 2500, zone: NO_ZONE, ...ROUND_BOTS },
+    notes: "CDO applied: 6 solos, 90 s rounds, 16 s lineup + 6 s post-round. Retail counts DOWN from StartingScore 3 (lives, TeamScoreToWin 999999 = never by score); our sim counts rounds won UP to 3 — same length, different HUD meaning, so 999999 is not replicated. Bracket pairing / culling not simulated",
   },
   domination: {
-    key: "domination", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 4, teamScoreToWin: 150, toggles: "breach",
+    key: "domination", evidence: "asset", drop: false, trains: false, maxPlayersPerTeam: 4, teamScoreToWin: 150, toggles: "breach",
     hud: "/Game/Loki/Core/GameModes/Domination/BP_DominationHUD",
+    playerController: pcOf(`${GM_ROOT}/Domination`, "BP_LokiPlayerController_Domination"),
+    cooked: { TeamScoreToWin: 150, RoundDuration: 600, LineupPhaseDuration: 30, SuddenDeathDuration: 20, PerRoundGold: 7000,
+      PlayerStateClass: "BP_LokiPlayerState_Domination_C" },
     rules: { mode: "team_score", teamCount: 2, maxPlayers: 8, botCount: 7, minPlayers: 1, respawnMs: 5000, endOnLastTeam: false,
-      durationMs: 15 * 60_000, spawnRadius: 2500, zone: NO_ZONE, ...ARENA_BOTS,
+      durationMs: 10 * 60_000, countdownMs: 30_000, spawnRadius: 2500, zone: NO_ZONE, ...ARENA_BOTS,
       objective: { kind: "capture", points: 3, pointRadius: 500, captureSec: 8, scoreEveryMs: 4000, scoreLimit: 150 } },
-    notes: "objectives.ts capture: points A/B/C between the bases, 8 s capture (retail basecamp crowd rate), +1 per held point every 4 s, first to 150",
+    notes: "objectives.ts capture: points A/B/C between the bases, 8 s capture (retail basecamp crowd rate), +1 per held point every 4 s. CDO applied: first to 150, 10 min, 30 s lineup; not applied: sudden death, 7000 gold per round",
   },
   prisma_bank: {
-    key: "prisma_bank", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 3, teamScoreToWin: 100, toggles: "breach",
+    key: "prisma_bank", evidence: "asset", drop: false, trains: false, maxPlayersPerTeam: 3, teamScoreToWin: 500, toggles: "breach",
     hud: "/Game/Loki/Core/GameModes/PrismaBank/BP_PrismaBankHUD",
+    playerController: pcOf(`${GM_ROOT}/PrismaBank`, "BP_LokiPlayerController_PrismaBank"),
+    cooked: { TeamScoreToWin: 500, RoundDuration: 600, LineupPhaseDuration: 20, FirstRoundLineupPhaseDuration: 20, InitialGold: 10000,
+      AlwaysTeamfightScore: 500, ScoreThresholdToGoldReward: [200, 400, 600],
+      PlayerStateClass: "BP_LokiPlayerState_PrismaBank_C" },
     rules: { mode: "team_score", teamCount: 4, maxPlayers: 12, botCount: 11, minPlayers: 1, respawnMs: 8000, endOnLastTeam: false,
-      durationMs: 15 * 60_000, spawnRadius: 3000, zone: NO_ZONE, ...ARENA_BOTS,
-      objective: { kind: "bank", mineEveryMs: 14_000, mineCap: 4, bankRadius: 600, scoreLimit: 100 } },
-    notes: "objectives.ts bank: prisma from a centre mine (2) + side mines (1) and from kills (victim drops carried + 1); walk it into your own bank (team base); first to 100",
+      durationMs: 10 * 60_000, countdownMs: 20_000, spawnRadius: 3000, zone: NO_ZONE, ...ARENA_BOTS,
+      objective: { kind: "bank", mineEveryMs: 14_000, mineCap: 4, bankRadius: 600, scoreLimit: 500 } },
+    notes: "objectives.ts bank: prisma from a centre mine (2) + side mines (1) and from kills (victim drops carried + 1); walk it into your own bank (team base). CDO applied: first to 500, 10 min, 20 s lineup — our deposit values are small, so most matches end on the clock (highest score wins); not applied: 10000 starting gold, score→gold thresholds",
   },
   barracuda: {
-    key: "barracuda", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 4, toggles: "breach",
+    key: "barracuda", evidence: "asset", drop: false, trains: false, maxPlayersPerTeam: 4, toggles: "breach",
     teamScoreToWin: 3,
+    hud: "/Game/Loki/Core/GameModes/BP_LastManHUD",
+    playerController: pcOf(`${GM_ROOT}/Barracuda`, "BP_BarracudaPlayerController"),
+    cooked: { TeamScoreToWin: 1, RoundDuration: 3660, IntermissionTime: 120, SpawnRevealPhaseDuration: 1, PregamePhaseDuration: 1,
+      GoldBountyPerCurrentStreak: [0, 0, 0, 250, 400, 600, 800, 1000, 1200, 1400, 2000], OverrideEquipmentSlotCount: 6, OverridePowerSlotCount: 2 },
     rules: { mode: "team_score", teamCount: 2, maxPlayers: 8, botCount: 7, minPlayers: 1, respawnMs: 10_000, endOnLastTeam: false,
-      durationMs: 25 * 60_000, spawnRadius: 3000, zone: NO_ZONE, ...ARENA_BOTS,
+      durationMs: 61 * 60_000, spawnRadius: 3000, zone: NO_ZONE, ...ARENA_BOTS,
       objective: { kind: "lanes", towerHp: 6000, coreHp: 10_000, towerRange: 1300, towerDamage: 150, minionEveryMs: 30_000, minionsPerWave: 3, minionHp: 550 } },
-    notes: "objectives.ts lanes: per team outer tower → inner tower → core (each invulnerable while the one in front stands), 3-minion waves every 30 s; destroy the enemy core; TeamScores = structures destroyed",
+    notes: "objectives.ts lanes: per team outer tower → inner tower → core (each invulnerable while the one in front stands), 3-minion waves every 30 s; destroy the enemy core; TeamScores = structures destroyed. CDO applied: 61 min clock, BP_LastManHUD; retail TeamScoreToWin 1 (= the nexus) is not replicated because our TeamScores count every structure",
   },
   swordfish: {
-    key: "swordfish", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 4, toggles: "breach",
+    key: "swordfish", evidence: "asset", drop: false, trains: false, maxPlayersPerTeam: 4, toggles: "breach",
     teamScoreToWin: 3,
+    hud: "/Game/Loki/Core/GameModes/BP_LastManHUD",
+    cooked: { TeamScoreToWin: 1, RoundDuration: 3660, IntermissionTime: 120, SpawnRevealPhaseDuration: 1, PregamePhaseDuration: 1,
+      GoldBountyPerCurrentStreak: [0, 0, 0, 250, 400, 600, 800, 1000, 1200, 1400, 2000], OverrideEquipmentSlotCount: 6, OverridePowerSlotCount: 2 },
     rules: { mode: "team_score", teamCount: 2, maxPlayers: 8, botCount: 7, minPlayers: 1, respawnMs: 8000, endOnLastTeam: false,
-      durationMs: 18 * 60_000, spawnRadius: 3000, zone: NO_ZONE, ...ARENA_BOTS,
+      durationMs: 61 * 60_000, spawnRadius: 3000, zone: NO_ZONE, ...ARENA_BOTS,
       objective: { kind: "lanes", towerHp: 4500, coreHp: 7500, towerRange: 1300, towerDamage: 170, minionEveryMs: 22_000, minionsPerWave: 4, minionHp: 450 } },
-    notes: "Barracuda variant (objectives.ts lanes): softer structures, bigger + faster minion waves, shorter clock (numbers ours)",
+    notes: "Barracuda variant (objectives.ts lanes): softer structures, bigger + faster minion waves, same cooked clock as Barracuda (61 min) and the base PlayerController (structure numbers ours)",
   },
   battlefield: {
-    key: "battlefield", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 4, toggles: "breach",
-    teamScoreToWin: 300,
+    key: "battlefield", evidence: "asset", drop: false, trains: false, maxPlayersPerTeam: 20, toggles: "breach",
+    teamScoreToWin: 600,
+    hud: "/Game/Loki/Core/GameModes/FFA/BP_FFAHUD",
+    cooked: { TeamScoreToWin: 600, RoundDuration: 1200, MaxPlayersPerTeam: 20, LineupPhaseDuration: 6, FirstRoundLineupPhaseDuration: 12,
+      PostPhaseDuration: 30, LevelByRound: [9], bUsesDeathboxes: false },
     rules: { mode: "team_score", teamCount: 2, maxPlayers: 8, botCount: 7, minPlayers: 1, respawnMs: 8000, endOnLastTeam: false,
-      durationMs: 20 * 60_000, spawnRadius: 3000, zone: NO_ZONE, ...ARENA_BOTS,
-      objective: { kind: "conquest", points: 5, pointRadius: 550, captureSec: 10, scoreEveryMs: 5000, killPoints: 2, scoreLimit: 300 } },
-    notes: "objectives.ts conquest (BP_CapturePoint_Battlefield exists in the paks): 5 points, +1 per held point every 5 s, +2 per enemy kill, first to 300",
+      durationMs: 20 * 60_000, countdownMs: 12_000, spawnRadius: 3000, zone: NO_ZONE, ...ARENA_BOTS,
+      objective: { kind: "conquest", points: 5, pointRadius: 550, captureSec: 10, scoreEveryMs: 5000, killPoints: 2, scoreLimit: 600 } },
+    notes: "objectives.ts conquest (BP_CapturePoint_Battlefield exists in the paks): 5 points, +1 per held point every 5 s, +2 per enemy kill. CDO applied: first to 600, 20 min, 12 s first lineup, BP_FFAHUD, 20 per team (GameState); lobby stays 4v4",
   },
   soccervive: {
-    key: "soccervive", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 3, toggles: "breach",
+    key: "soccervive", evidence: "asset", drop: false, trains: false, maxPlayersPerTeam: 3, toggles: "breach",
     hud: "/Game/Loki/Core/GameModes/Soccervive/BP_SoccerviveHUD",
     teamScoreToWin: 5,
+    cooked: { RoundDuration: 360, LineupPhaseDuration: 6, PostRoundPhaseDuration: 2,
+      PlayerStateClass: "BP_LokiPlayerState_Soccervive_C" },
     rules: { mode: "team_score", teamCount: 2, maxPlayers: 6, botCount: 5, minPlayers: 1, respawnMs: 4000, endOnLastTeam: false,
-      durationMs: 12 * 60_000, spawnRadius: 2000, zone: NO_ZONE, ...ARENA_BOTS,
+      durationMs: 6 * 60_000, countdownMs: 6000, spawnRadius: 2000, zone: NO_ZONE, ...ARENA_BOTS,
       objective: { kind: "ball", goalRadius: 450, kickoffMs: 3000, tackleDamage: 250, halfLength: 3400, scoreLimit: 5 } },
-    notes: "Grindball (objectives.ts ball): walk over the ball to pick it up, carry it into the enemy goal (their base), 250 damage tackles it loose, dying drops it; first to 5 goals",
+    notes: "Grindball (objectives.ts ball): walk over the ball to pick it up, carry it into the enemy goal (their base), 250 damage tackles it loose, dying drops it; first to 5 goals (no TeamScoreToWin in the CDO — inherited — so 5 is ours). CDO applied: 6 min, 6 s lineup",
   },
   tugofwar: {
-    key: "tugofwar", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 4, toggles: "breach",
+    key: "tugofwar", evidence: "asset", drop: false, trains: false, maxPlayersPerTeam: 4, toggles: "breach",
     hud: "/Game/Loki/Core/GameModes/TugOfWar/BP_TugOfWarHUD",
     teamScoreToWin: 100,
+    playerController: pcOf(`${GM_ROOT}/TugOfWar`, "BP_LokiPlayerController_TugOfWar"),
+    cooked: { TeamScoreToWin: 100, RoundDuration: 150, NumRounds: 2, LineupPhaseDuration: 45, PostRoundPhaseDuration: 3, PostPhaseDuration: 30,
+      MaxBankedTime: 180, TimeToAddOnCapture: 45, InitialMinionSpawnTime: 25, MinionRespawnTime: 60, PerRoundGold: 5000,
+      PlayerStateClass: "BP_LokiPlayerState_TugOfWar_C" },
     rules: { mode: "team_score", teamCount: 2, maxPlayers: 8, botCount: 7, minPlayers: 1, respawnMs: 6000, endOnLastTeam: false,
-      durationMs: 15 * 60_000, spawnRadius: 2500, zone: NO_ZONE, ...ARENA_BOTS,
+      durationMs: 15 * 60_000, countdownMs: 45_000, spawnRadius: 2500, zone: NO_ZONE, ...ARENA_BOTS,
       objective: { kind: "tug", pointRadius: 550, pushSpeed: 55, halfLength: 3000 } },
-    notes: "objectives.ts tug: one point between the bases; the team with more players on it pushes it (55 uu/s, crowd rate) — into the enemy base wins; TeamScores = % pushed",
+    notes: "objectives.ts tug: one point between the bases; the team with more players on it pushes it (55 uu/s, crowd rate) — into the enemy base wins; TeamScores = % pushed (TeamScoreToWin 100 matches the CDO). CDO applied: 45 s lineup; not applied: 2 × 150 s rounds with banked capture time (one continuous push here), minions",
   },
   holdout: {
-    key: "holdout", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 4, toggles: "breach",
+    key: "holdout", evidence: "asset", drop: false, trains: false, maxPlayersPerTeam: 4, toggles: "breach",
     teamScoreToWin: 10,
+    playerController: pcOf(PC_ROOT, "BP_LokiPlayerController_Dev_PvE"),
+    cooked: { MaxTeamSize: 4, MaxPlayerStates: 12, TeamScoreToWin: 1, LineupPhaseDuration: 0.1, PregamePhaseDuration: 0.1, bAllowRevives: true },
     rules: { mode: "pve", pveHumanTeam: 0, teamCount: 2, maxPlayers: 14, botCount: 10, minPlayers: 1, respawnMs: 8000, endOnLastTeam: false,
       durationMs: 25 * 60_000, spawnRadius: 3000, zone: NO_ZONE, botGraceMs: 5_000, botAggroSpreadMs: 0, botVsHumanDamageScale: 0.3,
       objective: { kind: "waves", waves: 10, waveIntermissionMs: 10_000, waveBase: 1, defenders: 4, enemyDamageScale: 0.45 } },
-    notes: "objectives.ts waves: 10 escalating waves of hero bots (size 2→10, HP ×0.48→×1.2) around the defenders' base; bots fill the defenders to 4; dead defenders return when the wave is cleared; every defender down = loss (PvE minion classes not replicable yet)",
+    notes: "objectives.ts waves: 10 escalating waves of hero bots (size 2→10, HP ×0.48→×1.2) around the defenders' base; bots fill the defenders to 4; dead defenders return when the wave is cleared; every defender down = loss (PvE minion classes not replicable yet). CDO: teams of 4 (matches), 12 player states; retail TeamScoreToWin 1 not replicated (our score counts waves)",
   },
   training: {
     key: "training", evidence: "guess", drop: false, trains: false, maxPlayersPerTeam: 1, toggles: "breach",
     rules: { mode: "practice", teamCount: 2, maxPlayers: 4, botCount: 3, minPlayers: 1, respawnMs: 3000, endOnLastTeam: false,
       durationMs: 60 * 60_000, countdownMs: 0, spawnRadius: 800, zone: NO_ZONE, botGraceMs: -1 },
-    notes: "passive target bots that never attack, 60 min, respawn 3 s",
+    cooked: {},
+    notes: "passive target bots that never attack, 60 min, respawn 3 s (numbers ours: Default__BP_GameMode_BasicTraining_C overrides nothing, so every value is the engine/base default)",
   },
 };
 MODE_PROFILES.deathmatch = MODE_PROFILES.arena!;
