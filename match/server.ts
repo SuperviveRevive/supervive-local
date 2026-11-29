@@ -92,6 +92,13 @@ const GUID_STATS_CDO = 0x6007n;
 const statsGuid = (ord: number) => 0x8000n + BigInt(ord) * 0x10n;
 const STATS_CH_BASE = Number(process.env.LOKI_STATS_CH_BASE || 500);
 const STATS_HANDLE = Number(process.env.LOKI_STATS_HANDLE || 17);
+/** ALokiScoreboardRow (friend's RE, LokiPlayerCards.h; retail flow 7039 sent the local team's rows only): its BeginPlay sets the
+ *  owner PlayerState's ScoreboardRow (+0x698), which the HUD team panel and the end-of-game cards wait for; without it the
+ *  teammate rows read "LokiPlayerName". AActor's 16 handles, then bIsAlive h17 to Deaths h26 (row_first 11 = handle 17). */
+const REP_ROWS = process.env.LOKI_REP_ROWS !== "0";
+const GUID_ROW_CDO = 0x600Bn;
+const rowGuid = (ord: number) => 0xd000n + BigInt(ord) * 0x10n;
+const ROW_CH_BASE = Number(process.env.LOKI_ROW_CH_BASE || 2800);
 /** ALokiPlayerState_HeroAffiliated ("carrier", LokiPlayerState_HeroAffiliated.h): Owner = the PlayerState; the client's
  *  OnRep_Owner wires the hero's ASC + attribute sets (hero+0xF00/F08/F10). The retail mover reads MoveSpeed / MaxAcceleration /
  *  YawRotationRate from the carrier's stable "AttributeSet" — all zero until replicated, i.e. accel 0 and a hero that never turns. */
@@ -1857,7 +1864,7 @@ export class UEGameServer {
   private despawnPlayer(p: Player) {
     if (process.env.LOKI_DESPAWN === "0") return;
     const ord = this.statsOrdinal(p);
-    const chans = [p.channel - 1, p.channel + 1, STATS_CH_BASE + ord, CARRIER_CH_BASE + ord];
+    const chans = [p.channel - 1, p.channel + 1, STATS_CH_BASE + ord, CARRIER_CH_BASE + ord, ROW_CH_BASE + ord];
     for (const conn of this.conns.values()) {
       if (conn.state !== "joined") continue;
       for (const ch of chans) {
@@ -1998,6 +2005,7 @@ export class UEGameServer {
       add(GUID_TEAMONLY_CDO, "Default__LokiTeamState_TeamOnly", GUID.GamePackage, false);
     }
     if (REP_STATS) add(GUID_STATS_CDO, "Default__LokiPlayerState_Stats", GUID.GamePackage, false);
+    if (REP_ROWS) add(GUID_ROW_CDO, "Default__LokiScoreboardRow", GUID.GamePackage, false);
     if (REP_CARRIER) add(GUID_CARRIER_CDO, "Default__LokiPlayerState_HeroAffiliated", GUID.GamePackage, false);
     // Dynamic (even) actor GUIDs are introduced by their spawn bunch, never by path:
     // a path export makes the client log "RegisterNetGUID_Client: Guid with pathname".
@@ -2053,6 +2061,42 @@ export class UEGameServer {
         writeNewActor(w, statsGuid(ord), GUID_STATS_CDO, [0, 0, 0], [0, 0, 0], GUID.Level);
         writeContentBlock(w, true, true, payload.buffer(), payload.bits);
       }, { ch, open: true, reliable: true, exports, mustBeMapped: [GUID_STATS_CDO, GUID.GamePackage], nameIndex: EChannelName.Actor });
+    } else {
+      this.sendBunch(conn, (w) => writeContentBlock(w, true, true, payload.buffer(), payload.bits), { ch, reliable: true, nameIndex: EChannelName.Actor });
+    }
+    if (REP_ROWS) this.sendRow(conn, p, initial);
+  }
+
+  /** Opens / updates a teammate's ALokiScoreboardRow on this connection (own team only, like retail). */
+  private sendRow(conn: UEConn, p: Player, initial: boolean) {
+    const ord = this.statsOrdinal(p);
+    const ch = ROW_CH_BASE + ord;
+    if (initial && conn.channels.has(ch)) return;
+    if (!initial && !conn.channels.has(ch)) return;
+    if (initial) {
+      const self = [...this.players.values()].find((q) => q.connKey === this.key(conn.addr));
+      if (!self || self.team !== p.team) return;
+    }
+    const C = "LokiScoreboardRow";
+    const u32 = (v: number) => (w: BitWriter) => w.uint32(v >>> 0);
+    const values: Array<[NetField | null, (w: BitWriter) => void]> = [
+      rawField(17, "bIsAlive", (w) => w.bit(p.alive)),
+      rawField(22, "Level", u32(1)),
+      rawField(23, "Knocks", u32(p.kills | 0)),
+      rawField(25, "Assists", u32(p.assists | 0)),
+      rawField(26, "Deaths", u32(p.deaths | 0)),
+    ];
+    const payload = new BitWriter(512);
+    this.propPayload(payload, initial ? [
+      this.val(C, "RemoteRole", 1), this.val(C, "Owner", p.psGuid), this.val(C, "Role", 3), ...values,
+    ] : values);
+    if (initial) {
+      conn.channels.add(ch);
+      const exports = this.exportsFor(p, conn);
+      this.sendBunch(conn, (w) => {
+        writeNewActor(w, rowGuid(ord), GUID_ROW_CDO, [0, 0, 0], [0, 0, 0], GUID.Level);
+        writeContentBlock(w, true, true, payload.buffer(), payload.bits);
+      }, { ch, open: true, reliable: true, exports, mustBeMapped: [GUID_ROW_CDO, GUID.GamePackage], nameIndex: EChannelName.Actor });
     } else {
       this.sendBunch(conn, (w) => writeContentBlock(w, true, true, payload.buffer(), payload.bits), { ch, reliable: true, nameIndex: EChannelName.Actor });
     }

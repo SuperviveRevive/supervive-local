@@ -206,6 +206,15 @@ try {
   }
   while (Date.now() < deadline && !clients.every((c) => c.opens.has(findPlayer(c.id).channel + 1))) await Bun.sleep(100);
   check("both heroes landed and opened on their owners", clients.every((c) => c.opens.has(findPlayer(c.id).channel + 1)));
+  {
+    // ALokiScoreboardRow (HUD team rows' name source): each human's client opens its teammates' rows and no enemy's.
+    const ROW = Number(process.env.LOKI_ROW_CH_BASE || 2800);
+    const rowCh = (p: any) => ROW + Number((p.psGuid - 0x2000n) / 0x10n);
+    const mates = clients.map((c) => findPlayer(c.id));
+    const bots = [...S.players.values()].filter((p: any) => p.isBot);
+    check("scoreboard rows: each human sees both teammates' rows", clients.every((c) => mates.every((m) => c.opens.has(rowCh(m)))));
+    check("scoreboard rows: no row for another team", clients.every((c) => bots.every((b: any) => !c.opens.has(rowCh(b)))));
+  }
   while (Date.now() < deadline && S.match.phaseRaw !== "playing") await Bun.sleep(100);
   check("match playing", S.match.phaseRaw === "playing");
 
