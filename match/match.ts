@@ -213,6 +213,15 @@ const BOTS_HIT_HUMANS = process.env.LOKI_BOTS_HIT_HUMANS !== "0";
 const ZONE_HITS_HUMANS = process.env.LOKI_ZONE_HITS_HUMANS === "1";
 /** MaxHealth per hunter (CT_LokiCharacterAttributes level 1). */
 const HERO_HP: Record<string, number> = { Alchemist: 1290, Assault: 1225, BacklineHealer: 1225, Beebo: 1500, BountyHunter: 1225, BurstCaster: 1290, Earthtank: 1290, FarShot: 1225, FireFox: 1290, Flex: 1225, Freeze: 1290, Gunner: 1475, HookGuy: 1445, Huntress: 1100, Reaper: 1225, ResHealer: 1290, RocketJumper: 1225, Ronin: 1290, ShieldBot: 1475, Sniper: 1225, Stalker: 1290, Storm: 1400, Succubus: 1290, Void: 1150, Wukong: 1506 };
+/** Canonical "Hero:Name" for any casing ("hero:stalker", "Stalker", "Hero:STALKER"). The backend stores picks in
+ *  mixed case; every per-hero table here is keyed by the canonical name, and a miss silently fell back to rules.hp
+ *  (220), so a human spawned with 220 HP against full-HP bots. */
+const HERO_CANON = new Map(Object.keys(HERO_HP).map((k) => [k.toLowerCase(), k]));
+export function canonicalHeroId(id: string | undefined): string | undefined {
+  if (!id) return id;
+  const k = HERO_CANON.get(id.replace(/^hero:/i, "").toLowerCase());
+  return k ? `Hero:${k}` : id;
+}
 const BOT_MAX_GLIDE_MS = Number(process.env.LOKI_BOT_MAX_GLIDE_MS || 20000);
 const HUMAN_MELEE_REACH = Number(process.env.LOKI_HUMAN_MELEE_REACH || 450);
 const HUMAN_RANGED_REACH = Number(process.env.LOKI_HUMAN_RANGED_REACH || 1500);
@@ -424,6 +433,7 @@ export class MatchWorld {
     return c;
   }
   private makeCombatant(id: string, name: string, team: number, heroId: string | undefined, isBot: boolean, index: number): Combatant {
+    heroId = canonicalHeroId(heroId);
     // Sunflower spread over the whole drop disk: ~2,400 units between neighbours at 36 players,
     // well outside BOT_ENGAGE_RANGE, so nobody starts in a fight.
     const n = Math.max(1, this.rules.maxPlayers);
@@ -495,7 +505,16 @@ export class MatchWorld {
     for (const [id, c] of this.combatants) if (c.isBot && !ids.has(id)) this.combatants.delete(id); // drop free-fill bots
     for (const m of members) {
       const existing = this.combatants.get(m.id);
-      if (existing) { existing.team = m.team; if (m.heroId) existing.heroId = m.heroId; existing.name = m.name || existing.name; continue; }
+      if (existing) {
+        existing.team = m.team; existing.name = m.name || existing.name;
+        const hid = canonicalHeroId(m.heroId);
+        if (hid && hid !== existing.heroId) {
+          existing.heroId = hid;
+          // a hero swap before the start re-rolls that hero's HP (the old hero's, or the 220 fallback, otherwise stuck)
+          if (!this.started) { existing.maxHp = HERO_HP[hid.replace(/^Hero:/, "")] ?? this.rules.hp; existing.hp = existing.maxHp; }
+        }
+        continue;
+      }
       if (!m.isBot) continue; // humans are seated when they connect
       this.combatants.set(m.id, this.makeCombatant(m.id, m.name, m.team, m.heroId, true, this.combatants.size));
     }

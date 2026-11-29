@@ -217,4 +217,14 @@ console.log("UE match simulation: bot fill, teams, movement, abilities, combat, 
   assert.ok(!pre.w.result.results.some((r: any) => r.userId === "lobbyleaver"), "leaving before the start leaves no row");
 }
 
+// hero ids in any casing get the hero's real HP ("hero:stalker" used to fall back to 220 HP)
+{
+  const h = harness({ minPlayers: 1, botCount: 1, maxPlayers: 2 });
+  for (const id of ["hero:stalker", "Hero:stalker", "Stalker", "Hero:Stalker"]) {
+    const c = h.w.addPlayer(`p_${id}`, "p", { heroId: id });
+    assert.equal(c.heroId, "Hero:Stalker", `${id} canonicalised`);
+    assert.equal(c.maxHp, 1290, `${id} gets Stalker's 1290 HP, not the 220 fallback`);
+  }
+}
+
 console.log("UE match usmap tables + round lifecycle pass");
