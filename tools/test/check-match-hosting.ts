@@ -46,6 +46,15 @@ try {
   procs[1].kill("SIGTERM");
   const gone = await until(() => get("/api/ds/servers"), (r) => (r.j?.servers?.length ?? 1) === 0, 6000);
   t.ok("match server deregisters on shutdown", gone.j?.servers?.length === 0);
+  // issue #2: a SIGKILLed server never deregisters; the backend must evict it on its own
+  procs.push(Bun.spawn(["bun", join(ROOT, "match/run.ts")], { env: { ...process.env, REVIVE_PORT: String(BP), REVIVE_MATCH_PORT: String(UDP), REVIVE_MATCH_STATUS_PORT: String(STATUS), REVIVE_DATA_DIR: d }, stdout: "ignore", stderr: "ignore" }));
+  const re = await until(() => get("/api/ds/servers"), (r) => r.j?.servers?.length === 1, 15000);
+  t.ok("a restarted match server registers once (no stale twin)", re.j?.servers?.length === 1);
+  const beats = await until(() => get("/api/ds/servers"), (r) => Date.now() - (r.j?.servers?.[0]?.seenAt ?? 0) < 3000, 6000);
+  t.ok("the match server heartbeats at LOKI_DS_HEARTBEAT_MS (2 s), not 15 s", Date.now() - (beats.j?.servers?.[0]?.seenAt ?? 0) < 3000);
+  procs[2].kill("SIGKILL");
+  const evicted = await until(() => get("/api/ds/servers"), (r) => (r.j?.servers?.length ?? 1) === 0, 20000);
+  t.ok("a SIGKILLed match server is evicted after ~10 s of silence", evicted.j?.servers?.length === 0, JSON.stringify(evicted.j));
 } catch (e) {
   t.ok("gate crashed", false, String((e as Error).stack || e));
 } finally {

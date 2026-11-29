@@ -197,4 +197,15 @@ console.log("UE match simulation: bot fill, teams, movement, abilities, combat, 
   assert.equal(h.w.getSnapshot().roundPhaseCode, 7, "playing = Combat");
 }
 
+// issue #5: abyss handling is per map — Breach keeps its line, learned-only maps get one under their floor, unknown maps none
+{
+  const S = await import("../../../match/spawnpoints.ts");
+  assert.equal(S.abyssLine("/Game/Loki/Maps/SkylandsBreach/LVL_SkylandsBreach"), -700, "Breach: the fixed -700 line");
+  assert.ok(S.hasFloorData("/Game/Loki/Maps/SkylandsBreach/LVL_SkylandsBreach"), "Breach has floor data (falls are lethal)");
+  const prac = S.abyssLine("/Game/Loki/Maps/PracticeMap/LVL_Practice");
+  assert.ok(prac !== null && prac < 85 - 1500, `learned-only map: line under the lowest learned floor (got ${prac})`);
+  assert.ok(!S.hasFloorData("/Game/Loki/Maps/PracticeMap/LVL_Practice"), "learned points alone do not make a fall lethal");
+  assert.equal(S.abyssLine("/Game/Loki/Maps/Training/LVL_Training"), null, "map with no floor knowledge: no abyss kill, no rescue");
+}
+
 console.log("UE match usmap tables + round lifecycle pass");

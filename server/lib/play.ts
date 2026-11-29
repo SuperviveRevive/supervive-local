@@ -43,6 +43,9 @@ const invites: Invite[] = [];
 const hosts = new Map<string, Host>();
 
 const HOST_TIMEOUT = 45_000;
+/** Idle hosts (no match) are dropped after this much silence: 5 missed 2 s heartbeats. A host running a match keeps
+ *  the longer HOST_TIMEOUT grace (a match server can stall a beat under load) and is then failed as host_lost. */
+const HOST_STALE_MS = Number(process.env.REVIVE_HOST_STALE_MS) || 10_000;
 const STATE_ENUM: Record<Match["state"], number> = { HeroSelect: 1, Allocating: 3, AwaitingReady: 4, InProgress: 5, Complete: 7 };
 
 // ---------------------------------------------------------------------------------------------
@@ -327,12 +330,36 @@ export function activeMatch(uid: string): Match | undefined {
 }
 
 function freeHost(): Host | undefined {
-  return [...hosts.values()].find((h) => !h.matchId && Date.now() - h.seenAt < HOST_TIMEOUT && /Ready|Scheduled|RequestReady/.test(h.state));
+  // most recently seen first, so a fresh registration beats a stale twin on the same address:port
+  return [...hosts.values()].sort((a, b) => b.seenAt - a.seenAt)
+    .find((h) => !h.matchId && Date.now() - h.seenAt < HOST_STALE_MS && /Ready|Scheduled|RequestReady/.test(h.state));
+}
+
+/** Drop hosts that stopped heartbeating (killed, crashed, PC asleep): idle after HOST_STALE_MS, busy after 2 × HOST_TIMEOUT. */
+export function evictStaleHosts(now = Date.now()) {
+  for (const [id, h] of hosts) {
+    const m = matches.get(h.matchId);
+    const busy = !!m && m.state !== "Complete";
+    if (now - h.seenAt > (busy ? HOST_TIMEOUT * 2 : HOST_STALE_MS)) {
+      hosts.delete(id);
+      console.log(`[host] evicted ${h.name} at ${h.address}:${h.port} (silent ${Math.round((now - h.seenAt) / 1000)} s)`);
+    }
+  }
+}
+
+/** A host re-registering on an address:port replaces whatever was listed there (a restarted server gets a new id). */
+function dropTwins(h: Host) {
+  for (const [id, o] of hosts) {
+    if (id === h.hostId || o.address !== h.address || o.port !== h.port) continue;
+    const m = matches.get(o.matchId);
+    if (!m || m.state === "Complete") hosts.delete(id);
+  }
 }
 
 /** One scheduler step; runs every 500 ms and after every queue change. */
 export function tick() {
   const now = Date.now();
+  evictStaleHosts(now);
   for (const q of queues()) {
     const waiting = [...parties.values()].filter((p) => p.state === "Matchmaking" && p.ticket?.queue === q.id).sort((a, b) => a.ticket!.at - b.ticket!.at);
     while (waiting.length) {
@@ -405,6 +432,7 @@ export function handlePlay(c: Ctx): Response | null {
       name: `match-server ${sid}`, state: "Ready", matchId: hosts.get(sid)?.matchId || "", seenAt: Date.now(),
     };
     hosts.set(sid, h);
+    dropTwins(h);
     console.log(`[host] match server ${sid} at ${h.address}:${h.port}`);
     return json({ ok: true, serverId: sid }, 201);
   }
@@ -442,6 +470,7 @@ export function handlePlay(c: Ctx): Response | null {
       name: String(body.name || "host").slice(0, 40), state: "Scheduled", matchId: "", seenAt: Date.now(),
     };
     hosts.set(h.hostId, h);
+    dropTwins(h);
     console.log(`[host] registered ${h.name} at ${h.address}:${h.port}`);
     return json({ hostId: h.hostId, hostKey: h.key });
   }

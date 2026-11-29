@@ -43,6 +43,10 @@ const q = JSON.parse(readFileSync(join(data, "queues.json"), "utf8")).queues;
 t.eq("seeded queues (unpairable alias dropped)", q.length, 1);
 t.eq("queue paired to map", q[0]?.map, "/Game/Loki/Maps/Islands/LVL_Islands");
 
+const data2 = join(root, "data-noini");
+const noIni = Bun.spawnSync(["bun", join(import.meta.dir, "..", "setup.ts"), "--game", game, "--listing", listing, "--data", data2], { stdout: "pipe", stderr: "pipe" });
+t.ok("no --ini and no queues.json: setup warns loudly that there will be no queues (issue #4)",
+  noIni.exitCode === 0 && /NO QUEUES/.test(noIni.stderr.toString()) && /packaged inside the paks/.test(noIni.stderr.toString()));
 writeFileSync(exe, randomBytes(1024 * 1024));
 r = run("--game", game);
 t.ok("rejects a non-2.0.4 executable", r.exitCode === 1 && /not SUPERVIVE 2\.0\.4/.test(r.stderr.toString()));
@@ -54,6 +58,8 @@ t.eq("usage error without --game", r.exitCode, 2);
 t.eq("normalise /Game form", normalise("/Game/Loki/X.uasset"), "Loki/Content/Loki/X.uasset");
 t.eq("normalise foreign path", normalise("Engine/Content/X.uasset"), null);
 t.eq("aliases parsed", readAliases(ini).length, 2);
+t.eq("two aliases collapsing to one queue id seed it once (issue #3)",
+  seedQueues([{ name: "IslandsBRGameMode", gameMode: "/Script/X.A" }, { name: "IslandsBR", gameMode: "/Script/X.A" }], cat).map((x) => x.id).join(","), "islands-br");
 t.eq("no catalog → no queues", seedQueues(readAliases(ini), buildCatalog([], "x")).length, 0);
 
 rmSync(root, { recursive: true, force: true });

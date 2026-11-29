@@ -4,6 +4,9 @@ import crypto from "node:crypto";
 import { mkdirSync, appendFileSync, existsSync, readFileSync } from "node:fs";
 /** Optional local packet log for debugging your own matches (off unless REVIVE_MATCH_PACKET_LOG is set to a directory). */
 const CAPTURE_DIR = process.env.REVIVE_MATCH_PACKET_LOG || "";
+/** Packets kept per client address, direction and match; 0 = unlimited (the default). Issue #6: a fixed 600 stopped
+ *  inside the join handshake, before any of the key presses or casts one wants to inspect. */
+const CAPTURE_MAX = Math.max(0, Number(process.env.REVIVE_MATCH_PACKET_LOG_MAX ?? 0) || 0);
 import { fileURLToPath } from "node:url";
 import INSTANCE_POLICY from "./tables/instance-policy.ts";
 import {
@@ -25,7 +28,7 @@ import { loadServerConfig, type ServerConfig } from "./config.ts";
 import { rpcHandles, detectRpcCalls, abilityIdForSpec } from "./abilities.ts";
 import * as CastVis from "./castvis.ts";
 import { HERO_FIELD, HERO_FIELD_MAX, MOVE_MODE, readRpcFields, decodeServerMovePacked, writeMoveResponse, type ClientMove, type MoveCorrection } from "./movement.ts";
-import { spawnPointFor, hasSpawnPoints, nearestFloor, landingFloor, floorSpawnList, floorAt, learnFloor, setModeSpawns, FFA_SPAWNS } from "./spawnpoints.ts";
+import { spawnPointFor, hasSpawnPoints, nearestFloor, landingFloor, floorSpawnList, floorAt, learnFloor, setModeSpawns, FFA_SPAWNS, abyssLine, hasFloorData } from "./spawnpoints.ts";
 import * as Zone from "./zone.ts"; // [zone] the storm (LOKI_ZONE_REP=0 disables)
 import * as Drop from "./drop.ts";
 import * as Gas from "./gas.ts";
@@ -492,7 +495,7 @@ export class UEGameServer {
     }
     if (this.options.register) {
       void this.registerWithBackend();
-      this.heartbeatTimer = setInterval(() => void this.heartbeat(), 15_000);
+      this.heartbeatTimer = setInterval(() => void this.heartbeat(), Math.max(500, this.config.heartbeatMs)); // LOKI_DS_HEARTBEAT_MS (run.ts: 2 s)
       this.heartbeatTimer.unref?.();
     }
     this.log(`[ue] Unreal replication server listening udp ${this.options.bindHost}:${this.options.udpPort} map=${this.currentMap} netver=${this.options.networkVersion} engineNetVer=${this.options.engineNetVersion} endpoint=${this.currentEndpoint() || "none"}`);
@@ -1082,13 +1085,15 @@ export class UEGameServer {
   private capCounts = new Map<string, number>();
   private cap(dir: "rx" | "tx", addr: { address: string; port: number }, data: Uint8Array, note = "") {
     if (!CAPTURE_DIR) return;
-    const k = `${addr.address}:${dir}`;
+    const match = (this.currentMatchId || "nomatch").replace(/[^A-Za-z0-9_-]/g, "_");
+    const k = `${match}:${addr.address}:${dir}`;
     const n = this.capCounts.get(k) || 0;
-    if (n >= 600) return;
+    if (CAPTURE_MAX && n >= CAPTURE_MAX) return;
     this.capCounts.set(k, n + 1);
     try {
       mkdirSync(CAPTURE_DIR, { recursive: true });
-      appendFileSync(`${CAPTURE_DIR}/ue-${addr.address}.jsonl`,
+      // one file per match id and client address, so a long session does not grow one file forever
+      appendFileSync(`${CAPTURE_DIR}/ue-${match}-${addr.address}.jsonl`,
         JSON.stringify({ t: Date.now(), dir, a: `${addr.address}:${addr.port}`, len: data.length, note, hex: Buffer.from(data).toString("hex") }) + "\n");
     } catch {}
   }
@@ -1458,7 +1463,10 @@ export class UEGameServer {
     player.yaw = m.yaw; player.pitch = m.pitch;
     player.lastMoveMs = now;
     this.match.setClientState(player.id, { x: m.loc[0], y: m.loc[1], z: m.loc[2], vx, vy, vz, yaw: m.yaw, pitch: m.pitch, grounded: m.mode === MOVE_MODE.Walking });
-    const killZ = Number(process.env.LOKI_RESCUE_Z || -700);
+    // Per-map abyss line (issue #5): Breach's -700 sent every other map, whose ground can sit lower, into an endless
+    // abyss-death / rescue loop. null = nothing known about this map's floor: trust the client, never kill or teleport.
+    const line = abyssLine(this.currentMap);
+    const killZ = line ?? -Infinity;
     if (!unresolvedBase && m.mode === MOVE_MODE.Walking && m.loc[2] > killZ + 300) {
       st.lastGood = [m.loc[0], m.loc[1], m.loc[2] + 60];
       learnFloor(this.currentMap, m.loc[0], m.loc[1], m.loc[2]);
@@ -1468,13 +1476,15 @@ export class UEGameServer {
     // Abyss: after the streaming grace a real fall off the island is a death (retail), not a free
     // teleport back to land. Respawn modes then bring the player back through the sim's respawn.
     const sim = this.match.get(player.id);
-    if (process.env.LOKI_ABYSS_KILL !== "0" && !inDrop && !unresolvedBase && m.loc[2] < killZ - 300
+    // a fall is lethal only where the floor is really known; on a learned-only map it is a rescue
+    const lethal = process.env.LOKI_ABYSS_KILL === "1" || (process.env.LOKI_ABYSS_KILL !== "0" && hasFloorData(this.currentMap));
+    if (line !== null && lethal && !inDrop && !unresolvedBase && m.loc[2] < killZ - 300
       && now > (player.abyssGraceUntil || 0) && sim?.alive && this.match.isStarted) {
       st.lastFixAt = now;
       this.log(`[ue] abyss death ${player.id} z=${Math.round(m.loc[2])}`);
       this.match.killByAbyss(player.id);
-    } else if (process.env.LOKI_RESCUE !== "0" && !inDrop && !unresolvedBase && m.loc[2] < killZ && now - st.lastFixAt > 2000
-      && (now <= (player.abyssGraceUntil || 0) || process.env.LOKI_ABYSS_KILL === "0" || !this.match.isStarted)) {
+    } else if (line !== null && process.env.LOKI_RESCUE !== "0" && sim?.alive !== false && !inDrop && !unresolvedBase && m.loc[2] < killZ && now - st.lastFixAt > 2000
+      && (now <= (player.abyssGraceUntil || 0) || !lethal || !this.match.isStarted)) {
       const sp0 = spawnPointFor(this.currentMap, player.team, player.id);
       const sp = st.lastGood ? { x: st.lastGood[0], y: st.lastGood[1], z: st.lastGood[2], source: "last-good" } : sp0;
       correction = { loc: [sp.x, sp.y, sp.z], vel: [0, 0, 0], mode: MOVE_MODE.Falling };
@@ -1785,8 +1795,9 @@ export class UEGameServer {
     const psBp = this.playerStateBp();
     add(GUID.PlayerStateBPPackage, psBp.pkg, 0n, false);
     add(GUID.PlayerStateClass, `Default__${psBp.cls}`, GUID.PlayerStateBPPackage, false);
-    add(GUID.PlayerControllerBPPackage, PLAYER_CONTROLLER_BP.pkg, 0n, false);
-    add(GUID.PlayerControllerClass, `Default__${PLAYER_CONTROLLER_BP.cls}`, GUID.PlayerControllerBPPackage, false);
+    const pcBp = this.playerControllerBp();
+    add(GUID.PlayerControllerBPPackage, pcBp.pkg, 0n, false);
+    add(GUID.PlayerControllerClass, `Default__${pcBp.cls}`, GUID.PlayerControllerBPPackage, false);
     const hero = heroBlueprint(player.heroId);
     add(heroPackageGuid(hero.index), hero.pkg, 0n, false);
     add(heroCdoGuid(hero.index), `Default__${hero.cls}`, heroPackageGuid(hero.index), false);
@@ -2632,6 +2643,11 @@ export class UEGameServer {
       `teams=${rules.teamCount} max=${rules.maxPlayers} respawn=${rules.respawnMs} rounds=${rules.roundsToWin ?? 0} teamScore=${rules.teamScoreLimit ?? 0} zone=${rules.zone?.enabled ? "on" : "off"} drop=${this.dropEnabled()}`);
   }
 
+  /** Mode PlayerController (issue #7): opt-in only (LOKI_MODE_PC=1) until a mode PC's net-function table is verified. */
+  private playerControllerBp() {
+    return this.modeProfile?.playerController && process.env.LOKI_MODE_PC === "1" ? this.modeProfile.playerController : PLAYER_CONTROLLER_BP;
+  }
+
   private playerStateBp() {
     return this.modeProfile?.playerState && process.env.LOKI_MODE_PS !== "0" ? this.modeProfile.playerState : PLAYER_STATE_BP;
   }
@@ -3234,7 +3250,8 @@ export class UEGameServer {
     const killer = event.killer === "zone" ? undefined : this.players.get(event.killer);
     const assists = event.assistants.map((id) => this.players.get(id)?.psGuid).filter((g): g is bigint => g !== undefined);
     const teamWipe = victim.team >= 0 && ![...this.players.values()].some((p) => p !== victim && p.team === victim.team && p.alive);
-    const abyss = event.weapon === "void" || event.weapon === "abyss" || victim.z < Number(process.env.LOKI_RESCUE_Z || -700);
+    const line = abyssLine(this.currentMap);
+    const abyss = event.weapon === "void" || event.weapon === "abyss" || (line !== null && victim.z < line);
     const max = Number(process.env.LOKI_GS_FIELD_MAX || 63);
     const build = (result: number, wipe: boolean) => {
       const p = Gas.encodeMulticastPlayerKilled({
@@ -3640,7 +3657,7 @@ export class UEGameServer {
       ["EnginePackage", "/Script/Engine"], ["GamePackage", "/Script/Loki"],
       ["GameStateBPPackage", gs.pkg], ["GameStateClass", `${gs.pkg}.Default__${gs.cls}`],
       ["PlayerStateBPPackage", this.playerStateBp().pkg], ["PlayerStateClass", `${this.playerStateBp().pkg}.Default__${this.playerStateBp().cls}`],
-      ["PlayerControllerBPPackage", PLAYER_CONTROLLER_BP.pkg], ["PlayerControllerClass", `${PLAYER_CONTROLLER_BP.pkg}.Default__${PLAYER_CONTROLLER_BP.cls}`],
+      ["PlayerControllerBPPackage", this.playerControllerBp().pkg], ["PlayerControllerClass", `${this.playerControllerBp().pkg}.Default__${this.playerControllerBp().cls}`],
     ];
     const pinned: string[] = [];
     for (const [k, path] of pins) { const v = g(path); if (v !== undefined) { (GUID as any)[k] = v; pinned.push(`${k}=${v}`); } }

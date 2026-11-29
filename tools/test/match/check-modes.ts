@@ -27,6 +27,14 @@ const prof = (k: string) => MODE_PROFILES[k]!.rules;
 // 1. Breach has no profile and the default rules are untouched.
 ok(modeProfileFor("SkylandsBreachBRGameMode", "/Game/Loki/Maps/SkylandsBreach/LVL_SkylandsBreach", "default") === null, "breach: no profile");
 ok(modeProfileFor("SkylandsBreachBRGameMode", "/Game/Loki/Maps/SkylandsBreach/LVL_SkylandsBreach", "trios") === null, "trios: no profile");
+{ // issue #7: cooked class defaults
+  const A = MODE_PROFILES.arena!;
+  ok(A.evidence === "asset" && A.teamScoreToWin === 5 && A.rules.roundDurationMs === 95_000 && A.maxPlayersPerTeam === 14, "arena: cooked LastMan CDO values (5 / 95 s / 14 per team)");
+  ok(A.playerController?.cls === "BP_LokiPlayerController_LastMan_C" && A.playerController.pkg.endsWith("/Controller/BP_LokiPlayerController_LastMan"), "arena: ModeProfile carries the mode's PlayerControllerClass");
+  ok([...new Set(Object.values(MODE_PROFILES).filter((p) => p.evidence === "guess").map((p) => p.key))].join(",") === "training", "only training stays 'guess' (its CDO overrides nothing)");
+  const fromCdo = ["turbobr", "arena", "tournament", "domination", "prisma_bank", "barracuda", "swordfish", "battlefield", "soccervive", "tugofwar", "holdout"];
+  ok(fromCdo.every((k) => MODE_PROFILES[k]!.evidence === "asset" && !!MODE_PROFILES[k]!.cooked), "the 11 profiles graded from their CDO keep the cooked values");
+}
 ok(DEFAULT_RULES.mode === "battle_royale" && DEFAULT_RULES.roundsToWin === undefined && DEFAULT_RULES.soloTeams === undefined, "DEFAULT_RULES unchanged");
 ok(resolveMode("SkylandsBreachBRGameMode", "/Game/Loki/Maps/SkylandsBreach/LVL_SkylandsBreach").gameState.cls === "BP_LokiBattleRoyaleGameState_Breach_C", "breach GS");
 
@@ -62,7 +70,8 @@ ok(Object.keys(MODE_TABLE).length >= 20, "mode table");
   ok(!!end && /rounds|time_limit/.test(end.reason), `arena: match ends by rounds (${end?.reason})`);
   if (end?.reason.endsWith("_rounds")) {
     const wins = h.w.getSnapshot().roundWins!;
-    ok(wins[end.winner!] === 4, `arena: winner has 4 round wins (${JSON.stringify(wins)})`);
+    const need = prof("arena").roundsToWin!;
+    ok(need === 5 && wins[end.winner!] === need, `arena: winner has the cooked 5 round wins (${JSON.stringify(wins)})`);
   }
 }
 

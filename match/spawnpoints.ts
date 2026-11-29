@@ -178,3 +178,21 @@ export function floorSpawnList(map: string): Pt[] {
   if (modeSpawns?.map === map) return modeSpawns.pts;
   return floorVerified.has(map) ? (table[map]?.player || []) : learnedFor(map);
 }
+
+/** The z below which a unit has fallen off this map, or null when nothing about the map's floor is known (issue #5).
+ *  Breach: its terrain triangles / verified spawns, so the fixed LOKI_RESCUE_Z (-700). Any other map: 2,000 uu under
+ *  the lowest floor humans were seen walking on (learned-floor), because a level's ground can sit far below -700.
+ *  null = no abyss handling at all: the client's own movement is trusted and nobody is killed or teleported. */
+export function abyssLine(map: string): number | null {
+  if (process.env.LOKI_ABYSS_Z) return Number(process.env.LOKI_ABYSS_Z);
+  if ((map === BREACH && process.env.LOKI_FLOOR_TRIS !== "0") || floorVerified.has(map)) return Number(process.env.LOKI_RESCUE_Z || -700);
+  const l = learnedFor(map);
+  if (!l.length) return null;
+  return Math.min(...l.map((p) => p[2])) - Number(process.env.LOKI_LEARNED_ABYSS_DROP || 2000);
+}
+
+/** Has this map's floor real data (terrain or verified spawns)? Learned points alone do not count. */
+export function hasFloorData(map: string): boolean {
+  return (map === BREACH && process.env.LOKI_FLOOR_TRIS !== "0") || floorVerified.has(map);
+}
+

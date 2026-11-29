@@ -70,7 +70,21 @@ if (import.meta.main) {
   } else {
     console.log("• no --listing given: the backend will start with an empty catalog (default loadouts only). See docs/SETUP.md.");
   }
-  const ini = opt("ini");
+  // DefaultEngine.ini ships inside the paks on a Steam install (Loki/Config/ is not on disk); use a loose copy if one
+  // exists, otherwise say loudly that no queues will exist (issue #4).
+  const loose = join(game, "Loki", "Config", "DefaultEngine.ini");
+  const ini = opt("ini") || (existsSync(loose) ? loose : undefined);
+  if (!opt("ini") && ini) console.log(`• using ${ini} (found on disk)`);
+  if (!ini && !existsSync(join(DATA, "queues.json"))) {
+    console.warn([
+      "",
+      "!! No --ini given and no queues.json yet: the backend will have NO QUEUES and nothing can be played.",
+      "!! DefaultEngine.ini is not on disk on a normal install - it is packaged inside the paks.",
+      "!! Export Loki/Config/DefaultEngine.ini with the same asset browser you used for --listing, then re-run with",
+      "!!   --ini <path to the exported DefaultEngine.ini>        (docs/SETUP.md section 3)",
+      "",
+    ].join("\n"));
+  }
   if (ini) {
     const aliases = readAliases(ini);
     writeFileSync(join(OUT, "modes.json"), JSON.stringify({ aliases }, null, 1));

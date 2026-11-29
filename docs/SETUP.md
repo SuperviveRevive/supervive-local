@@ -25,12 +25,24 @@ Give setup either:
 Produce it with any Unreal asset browser you trust, from your own install. Setup never reads pak
 contents itself.
 
+How many maps you get depends on your listing: a packaged-path listing of top-level `LVL_*` levels
+usually gives about 65. The game's own primary-asset registry counts more (116), because sub-levels
+(`_Ambient`, `_Blockout`, `_Persistent`, …) are registered as maps too — those are not playable on
+their own, so the smaller number is expected.
+
 Primary-asset names live inside the assets, so setup records several spellings for each asset and the
 backend grants all of them. Hunters match reliably; a minority of cosmetics may not.
 
 ## 3. Queues (`--ini`)
 
-Export your install's `Loki/Config/DefaultEngine.ini` and pass it with `--ini`. Setup reads the
+**`DefaultEngine.ini` is not on disk.** On a normal Steam install there is no `Loki/Config/` folder:
+the INI (with nine others) is packaged inside the paks, next to the assets. Export
+`Loki/Config/DefaultEngine.ini` from your own install with the same asset browser you used for the
+listing in section 2, and pass the exported file with `--ini`. Without it — and without an existing
+`local-data/queues.json` — setup prints a warning and the backend starts with **no queues**, so nothing
+can be played. (If a loose `Loki/Config/DefaultEngine.ini` does exist under `--game`, setup uses it.)
+
+Setup reads the
 `GameModeClassAliases` table and, if a catalog exists and `local-data/queues.json` does not, writes a
 starting queue list by pairing each alias with the map whose name shares its longest word.
 
