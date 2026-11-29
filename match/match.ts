@@ -856,7 +856,9 @@ export class MatchWorld {
     // end-of-game screen. Finish LOKI_HUMANS_OUT_MS (6 s) after the last human died; bots keep their placements.
     if (this.started && !this.endedAtMs && this.isElimination && process.env.LOKI_END_HUMANS_OUT !== "0") {
       const humans = Array.from(this.combatants.values()).filter((c) => !c.isBot);
-      if (humans.length && humans.every((c) => !c.alive)) {
+      // ...and only once their teams are out too: with bot teammates still up the dead human spectates them (retail).
+      const teamUp = (t: number) => Array.from(this.combatants.values()).some((c) => c.team === t && c.alive);
+      if (humans.length && humans.every((c) => !c.alive && (process.env.LOKI_HUMANS_OUT_TEAM === "0" || !teamUp(c.team)))) {
         if (!this.humansOutAt) this.humansOutAt = now;
         else if (now - this.humansOutAt >= Number(process.env.LOKI_HUMANS_OUT_MS || 6000)) {
           const alive = new Map<number, number>();

@@ -306,6 +306,8 @@ export interface UEServerOptions {
 interface Player {
   abyssGraceUntil?: number;
   possessCheckAt?: number;
+  /** left the match (ServerPlatformDisconnect / backend Leave) */
+  leaveRequested?: boolean;
   id: string;
   name: string;
   matchId: string;
@@ -715,6 +717,22 @@ export class UEGameServer {
         for (const conn of this.conns.values()) if (conn.state === "joined") this.sendGsProps(conn, [this.val(SV_CLASS.gameState, "ReplicatedNumRemainingPlayers", alive)]);
       }, 250);
     }
+    if ((event.type === "kill" || event.type === "respawn") && process.env.LOKI_DEATH_SPECTATE !== "0") {
+      // Retail (flow 7039 t=534.4): the dying player's PC gets ClientGotoState(Spectating) twice ~100 ms apart, which
+      // switches the client to its spectate camera (it then cycles teammates itself via ServerSpectateNextTeam). A respawn
+      // goes back with ClientGotoState(Playing) + ClientRestart(hero) (retail 535.1, on a fresh hero; ours is unhidden).
+      const id = event.type === "kill" ? event.victim : event.id;
+      const pl = this.playerById(id);
+      const conn = pl && !pl.isBot ? this.conns.get(pl.connKey) : undefined;
+      if (pl && conn && conn.state === "joined") {
+        if (event.type === "kill") {
+          setTimeout(() => this.sendGotoState(conn, pl, Drop.NAME_SPECTATING), 150);
+          setTimeout(() => this.sendGotoState(conn, pl, Drop.NAME_SPECTATING), 250);
+        } else {
+          setTimeout(() => { this.sendGotoState(conn, pl, Drop.NAME_PLAYING); this.sendClientRestart(conn, pl, false); }, 120);
+        }
+      }
+    }
     if (event.type === "kill" && REP_STATS) {
       // syncMatchState copies alive/kills/deaths from the sim; push both rows after it ran.
       setTimeout(() => {
@@ -832,11 +850,16 @@ export class UEGameServer {
           team: c.team, isBot: true, spawned: false, lastMoveMs: Date.now(), connKey: `bot:${c.id}`, kind: c.kind,
         });
       }
-      const p = this.players.get(c.id);
+      // Humans live under their connection key, so a plain get(c.id) missed them and their health/alive never left the
+      // spawn values: own HP bar stuck full, dead humans still "alive" server-side. Positions of humans stay
+      // client-driven (onClientMove); only the sim-owned state is copied.
+      const p = this.players.get(c.id) ?? (c.isBot ? undefined : this.playerById(c.id));
       if (!p) continue;
-      p.x = c.x; p.y = c.y; p.z = c.z;
-      p.vx = c.vx; p.vy = c.vy; p.vz = c.vz;
-      p.yaw = c.yaw; p.pitch = c.pitch;
+      if (p.isBot) {
+        p.x = c.x; p.y = c.y; p.z = c.z;
+        p.vx = c.vx; p.vy = c.vy; p.vz = c.vz;
+        p.yaw = c.yaw; p.pitch = c.pitch;
+      }
       p.health = c.hp; p.maxHealth = c.maxHp;
       p.shield = c.shield; p.maxShield = c.maxShield;
       p.alive = c.alive;
@@ -930,6 +953,36 @@ export class UEGameServer {
     } catch (err) {
       this.log("[ue] roster fetch failed", err instanceof Error ? err.message : err);
     }
+  }
+
+  /** Players who pressed Leave (backend /core-game/matches/:id/stop) — polled while anyone is connected. */
+  private kickPollAt = 0;
+  private async pollKicks() {
+    const mid = this.currentMatchId;
+    if (!this.options.backendUrl || !mid || mid === "unknown" || !this.conns.size || process.env.LOKI_LEAVE === "0") return;
+    const now = Date.now();
+    if (now - this.kickPollAt < Number(process.env.LOKI_KICK_POLL_MS || 1500)) return;
+    this.kickPollAt = now;
+    try {
+      const res = await fetch(`${this.options.backendUrl}/api/ds/matches/${encodeURIComponent(mid)}/kicks`);
+      const data = await res.json().catch(() => null) as { kicks?: string[] } | null;
+      for (const uid of data?.kicks ?? []) this.leavePlayer(uid, "backend stop");
+    } catch {}
+  }
+
+  /** Same exit as ServerPlatformDisconnect: out of the sim (its result row stays), then ClientPlatformDisconnect(true). */
+  leavePlayer(uid: string, why: string) {
+    const player = this.playerById(uid);
+    if (!player || player.isBot) return false;
+    const conn = this.conns.get(player.connKey);
+    if (!conn) return false;
+    if (!player.leaveRequested) {
+      player.leaveRequested = true;
+      this.log(`[match] ${player.id} left the match (${why})`);
+      this.match.removePlayer(player.id);
+    }
+    this.sendPcRpc(conn, player, "ClientPlatformDisconnect(true)", Gas.PC.ClientPlatformDisconnect, (w) => w.bit(true));
+    return true;
   }
 
   private async heartbeat() {
@@ -1545,6 +1598,10 @@ export class UEGameServer {
             this.log(`[ue] possession check from ${player.id} -> ClientRestart`);
             setTimeout(() => this.sendClientRestart(conn, player, false), 200);
           }
+        } else if (f.idx === 147 && process.env.LOKI_LEAVE !== "0") {
+          // ServerPlatformDisconnect: the client asks to leave. Take it out of the sim (match.ts keeps a departed human's
+          // result row, so rewards still pay) and answer the way retail ends a session, ClientPlatformDisconnect(true).
+          if (!player.leaveRequested) this.leavePlayer(player.id, "ServerPlatformDisconnect");
         } else if (!this.pcRpcSeen.has(f.idx)) {
           this.pcRpcSeen.add(f.idx);
           this.log(`[ue] pc rpc idx=${f.idx} bits=${f.bits} from ${player.id}`);
@@ -1617,7 +1674,7 @@ export class UEGameServer {
       st.lastFixAt = now;
       this.log(`[ue] abyss death ${player.id} z=${Math.round(m.loc[2])}`);
       this.match.killByAbyss(player.id);
-    } else if (process.env.LOKI_RESCUE !== "0" && !inDrop && !unresolvedBase && m.loc[2] < killZ && now - st.lastFixAt > 2000
+    } else if (process.env.LOKI_RESCUE !== "0" && sim?.alive !== false && !inDrop && !unresolvedBase && m.loc[2] < killZ && now - st.lastFixAt > 2000
       && (now <= (player.abyssGraceUntil || 0) || process.env.LOKI_ABYSS_KILL === "0" || !this.match.isStarted)) {
       const sp0 = spawnPointFor(this.currentMap, player.team, player.id);
       const sp = st.lastGood ? { x: st.lastGood[0], y: st.lastGood[1], z: st.lastGood[2], source: "last-good" } : sp0;
@@ -1629,7 +1686,7 @@ export class UEGameServer {
     }
     // Landed inside a prop (rocks are not in the floor triangles): the client reports Falling with no motion
     // at all. After LOKI_STUCK_MS put it down on the nearest verified player start (designer-clear ground).
-    if (process.env.LOKI_UNSTICK !== "0" && !inDrop && !correction && !unresolvedBase) {
+    if (process.env.LOKI_UNSTICK !== "0" && !inDrop && !correction && !unresolvedBase && sim?.alive !== false) {
       const still = Math.abs(m.loc[0] - st.x) < 1 && Math.abs(m.loc[1] - st.y) < 1 && Math.abs(m.loc[2] - st.z) < 1;
       if (m.mode === MOVE_MODE.Falling && still) st.stuckSince = st.stuckSince || now;
       else st.stuckSince = 0;
@@ -2054,6 +2111,9 @@ export class UEGameServer {
   /** Grant the owner's hero kit into its carrier ASC. Owner connection only (field 8 is owner-only on retail). */
   private grantAbilities(conn: UEConn, p: Player) {
     if (!REP_GAS) return;
+    // a delayed grant can fire after its connection left / the world reset; granting then left gas.has(p.id) set and the
+    // player's NEXT match never got its kit
+    if (!this.conns.has(this.key(conn.addr)) || ![...this.players.values()].includes(p)) return;
     const ord = this.statsOrdinal(p), ch = CARRIER_CH_BASE + ord;
     if (!conn.channels.has(ch) || this.gas.has(p.id)) return;
     const folder = heroBlueprint(p.heroId).id;
@@ -3866,6 +3926,7 @@ export class UEGameServer {
       this.interact?.tick(); // [armory] hook: push purse changes (kill gold, loot) to each owner's wallet
       this.proj.tick(); // close projectiles whose flight is over
       this.syncVisibleSets();
+      void this.pollKicks(); // Leave button via backend /stop
     }
     for (const [key, conn] of this.conns) {
       this.drainOut(conn);

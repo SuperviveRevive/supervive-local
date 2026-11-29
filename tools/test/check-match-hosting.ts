@@ -39,6 +39,13 @@ try {
   t.eq("players get the match server address", live.j?.ConnectionDetails?.address, `127.0.0.1:${UDP}`);
   const st2 = await until(() => fetch(`http://127.0.0.1:${STATUS}/status`).then((r) => r.json()).catch(() => null), (x: any) => JSON.stringify(x || {}).includes(mid), 8000);
   t.ok("match server is now running that match", JSON.stringify(st2 || {}).includes(mid));
+  // In-match Leave: the 2.0.4 client POSTs /core-game/matches/:id/stop; the backend frees the player and queues a kick
+  // the match server polls (it only polls while a client is connected, so the queued kick is still there).
+  const stop = await post(`/core-game/matches/${mid}/stop`, {}, tok);
+  t.eq("Leave (/stop) takes the player out of the match", stop.j?.MatchID, "");
+  const kicks = await get(`/api/ds/matches/${mid}/kicks`);
+  t.ok("Leave queues a kick for the match server", kicks.j?.kicks?.includes(login.j.userId), JSON.stringify(kicks.j));
+  t.eq("a kick is handed out once", (await get(`/api/ds/matches/${mid}/kicks`)).j?.kicks?.length, 0);
   const done = await post(`/core-game/matches/${mid}/complete`, { Results: [] });
   t.eq("completion ends the match", done.j?.State, "Complete");
   const back = await get(`/core-game/players/${login.j.userId}`, tok);
