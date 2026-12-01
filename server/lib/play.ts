@@ -392,6 +392,35 @@ function markInProgress(m: Match) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Players who pressed Leave in-match (2.0.4 client: POST /core-game/matches/:id/stop, retried ~3x). The match server
+// polls GET /api/ds/matches/:id/kicks and sends each one home (ClientPlatformDisconnect). Entries expire after 2 min.
+const pendingKicks = new Map<string, Map<string, number>>();
+function queueMatchKick(matchId: string, userId: string) {
+  if (!matchId || !userId) return;
+  let k = pendingKicks.get(matchId);
+  if (!k) { k = new Map(); pendingKicks.set(matchId, k); }
+  k.set(userId, Date.now());
+}
+function takeMatchKicks(matchId: string): string[] {
+  const k = pendingKicks.get(matchId);
+  if (!k) return [];
+  pendingKicks.delete(matchId);
+  const now = Date.now();
+  return [...k].filter(([, at]) => now - at < 120_000).map(([u]) => u);
+}
+
+function disassociate(who: string) {
+  const m = activeMatch(who);
+  if (m) {
+    const part = m.participants.find((x) => x.id === who);
+    if (part) part.connected = false;
+    matchOf.delete(who);
+    if (!m.participants.some((x) => !x.bot && matchOf.get(x.id) === m.id)) completeMatch(m, "everyone_left");
+  }
+  push(who, `/core-game/players/${who}`, corePlayerOut(who));
+  return corePlayerOut(who);
+}
+
 // HTTP
 
 export function handlePlay(c: Ctx): Response | null {
@@ -432,6 +461,8 @@ export function handlePlay(c: Ctx): Response | null {
     if (h && !h.key) { hosts.delete(sid); const m = matches.get(h.matchId); if (m) completeMatch(m, "host_shutdown"); }
     return noContent();
   }
+  const dsKicks = path.match(/^\/api\/ds\/matches\/([^/]+)\/kicks$/);
+  if (dsKicks && method === "GET") return json({ kicks: takeMatchKicks(decodeURIComponent(dsKicks[1])) });
   if (path === "/api/ds/servers" && method === "GET") return json({ servers: [...hosts.values()].map(({ key, ...h }) => h) });
 
   // ---- host registry (called by client/agones-sdk.mjs on the host PC) ----
@@ -531,18 +562,16 @@ export function handlePlay(c: Ctx): Response | null {
       const m = activeMatch(who);
       return json({ Active: !!m, TravelPlan: m ? travelPlan(m, who) : null });
     }
-    if (corePlayer[2]?.startsWith("/disassociate") || method === "DELETE") {
-      const m = activeMatch(who);
-      if (m) {
-        const part = m.participants.find((x) => x.id === who);
-        if (part) part.connected = false;
-        matchOf.delete(who);
-        if (!m.participants.some((x) => !x.bot && matchOf.get(x.id) === m.id)) completeMatch(m, "everyone_left");
-      }
-      push(who, `/core-game/players/${who}`, corePlayerOut(who));
-      return json(corePlayerOut(who));
-    }
+    if (corePlayer[2]?.startsWith("/disassociate") || method === "DELETE") return json(disassociate(who));
     return json(corePlayerOut(who));
+  }
+  // In-match Leave button: the 2.0.4 client does not tell the match server, it POSTs /core-game/matches/:id/stop. Drop
+  // the caller from the match here and queue a kick for the match server, which sends the client to the lobby.
+  const stopMatch = path.match(/^\/core-game\/matches\/([^/]+)\/stop$/);
+  if (stopMatch && method === "POST") {
+    const mid = decodeURIComponent(stopMatch[1]);
+    queueMatchKick(mid, uid);
+    return json(disassociate(uid));
   }
   if (path === "/core-game/me") { const m = activeMatch(uid); return json({ ActiveMatch: m ? matchOut(m, uid) : null }); }
   const pers = path.match(/^\/core-game\/matches\/([^/]+)\/player\/([^/]+)\/personalization$/);
