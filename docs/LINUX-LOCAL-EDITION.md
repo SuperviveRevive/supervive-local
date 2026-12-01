@@ -81,7 +81,7 @@ deserialization errors, 0 asset-load failures, unhandled calls down from >1100 t
   but those matches predate the test protocol — **unconfirmed**, needs one controlled match on Breach.
 - `REVIVE_MATCH_PACKET_LOG` caps at 600 packets per direction — too short to capture key presses late in a match.
 - `assetId()` stores the pick as `Hero:rocketjumper` (mixed case) while the catalog is lowercase; harmless for
-  `heroBlueprint()`, but `loadoutOf().skins[hero]` is case-sensitive.
+  `heroBlueprint()`, but `loadoutOf().skins[hero]` is case-sensitive. **The match sim was too**: a mixed-case pick missed `HERO_HP` and the human spawned with the 220 HP fallback — fixed, `match.ts canonicalHeroId()` normalises every hero id on entry.
 
 ## 5. Mode profiles: real cooked values vs `evidence: "guess"`
 

@@ -122,6 +122,8 @@ export interface Combatant {
   recentDamage: Array<{ by: string; atMs: number; amount: number }>;
   input: CombatantInput;
   lastFireMs: number;
+  /** last attack of any kind (primary or ability); attacking reveals a unit hiding in brush (brush.ts) */
+  lastAttackMs?: number;
   lastInputMs: number;
 }
 
@@ -133,8 +135,10 @@ export type MatchEvent =
   | { t: number; type: "match_start"; players: number; bots: number }
   | { t: number; type: "match_end"; winner: number | null; reason: string; durationMs: number }
   | { t: number; type: "kill"; killer: string; victim: string; assistants: string[]; weapon: string }
-  | { t: number; type: "damage"; source: string; target: string; amount: number; hp: number; ability: string }
-  | { t: number; type: "ability"; id: string; ability: string; ok: boolean; reason?: string }
+  | { t: number; type: "damage"; source: string; target: string; amount: number; hp: number; ability: string; shieldDamage?: number; killed?: boolean }
+  | { t: number; type: "ability"; id: string; ability: string; ok: boolean; reason?: string; target?: string | null }
+  /** a primary shot (bot fire or a sim-resolved human primary): `target` is who it was aimed at */
+  | { t: number; type: "shot"; id: string; target: string | null; hit: boolean }
   | { t: number; type: "zone"; radius: number; dps: number }
   | { t: number; type: "respawn"; id: string; x?: number; y?: number; z?: number }
   | { t: number; type: "unstick"; id: string; x: number; y: number; z: number; why?: string }
@@ -180,6 +184,8 @@ export interface MatchWorldOptions {
   spawnPoints?: () => number[][];
   /** Terrain height under (x, y), null over open sky; bots walk on it and never step off it. */
   floorAt?: (x: number, y: number) => number | null;
+  /** Brush concealment (brush.ts): is `target` hidden from `observer`? Positions are feet z. Absent = nothing is hidden. */
+  concealed?: (observer: { x: number; y: number; z: number; team: number }, target: { x: number; y: number; z: number; team: number; lastAttackMs?: number }) => boolean;
 }
 /** Client round lifecycle (values verified in data/204/usmap-enums-204.json). */
 export type RoundPhase =
@@ -207,9 +213,25 @@ const BOTS_HIT_HUMANS = process.env.LOKI_BOTS_HIT_HUMANS !== "0";
 const ZONE_HITS_HUMANS = process.env.LOKI_ZONE_HITS_HUMANS === "1";
 /** MaxHealth per hunter (CT_LokiCharacterAttributes level 1). */
 const HERO_HP: Record<string, number> = { Alchemist: 1290, Assault: 1225, BacklineHealer: 1225, Beebo: 1500, BountyHunter: 1225, BurstCaster: 1290, Earthtank: 1290, FarShot: 1225, FireFox: 1290, Flex: 1225, Freeze: 1290, Gunner: 1475, HookGuy: 1445, Huntress: 1100, Reaper: 1225, ResHealer: 1290, RocketJumper: 1225, Ronin: 1290, ShieldBot: 1475, Sniper: 1225, Stalker: 1290, Storm: 1400, Succubus: 1290, Void: 1150, Wukong: 1506 };
+/** Canonical "Hero:Name" for any casing ("hero:stalker", "Stalker", "Hero:STALKER"). The backend stores picks in
+ *  mixed case; every per-hero table here is keyed by the canonical name, and a miss silently fell back to rules.hp
+ *  (220), so a human spawned with 220 HP against full-HP bots. */
+const HERO_CANON = new Map(Object.keys(HERO_HP).map((k) => [k.toLowerCase(), k]));
+export function canonicalHeroId(id: string | undefined): string | undefined {
+  if (!id) return id;
+  const k = HERO_CANON.get(id.replace(/^hero:/i, "").toLowerCase());
+  return k ? `Hero:${k}` : id;
+}
 const BOT_MAX_GLIDE_MS = Number(process.env.LOKI_BOT_MAX_GLIDE_MS || 20000);
 const HUMAN_MELEE_REACH = Number(process.env.LOKI_HUMAN_MELEE_REACH || 450);
 const HUMAN_RANGED_REACH = Number(process.env.LOKI_HUMAN_RANGED_REACH || 1500);
+/** Aimed human hits (server.ts reads the aim from the client's ServerSetReplicatedTargetData): corridor half-widths around the
+ *  aim ray, extra radius round an AoE cursor point; LOKI_AIM_STRICT=1 = a miss is a miss (no nearest-enemy fallback). */
+const HUMAN_HIT_CORRIDOR = Number(process.env.LOKI_HUMAN_HIT_CORRIDOR || 150);
+const HUMAN_MELEE_CORRIDOR = Number(process.env.LOKI_HUMAN_MELEE_CORRIDOR || 260);
+const HUMAN_HIT_SLOP = Number(process.env.LOKI_HUMAN_HIT_SLOP || 80);
+const AIM_STRICT = process.env.LOKI_AIM_STRICT === "1";
+export interface HumanAim { yaw?: number; point?: [number, number, number]; targetIds?: string[] }
 const BOT_VS_HUMAN_DMG = Number(process.env.LOKI_BOT_VS_HUMAN_DMG || 0.4);
 const CAPSULE_HALF = Number(process.env.LOKI_CAPSULE_HALF || 90);
 const BOT_SIGHT = Number(process.env.LOKI_BOT_SIGHT || 2600);
@@ -307,6 +329,8 @@ export class MatchWorld {
    *  too because the client now draws the circle (LOKI_ZONE_HITS_HUMANS=0 keeps them immune). */
   /** BR elimination order: team -> ms its last member died (placement = 1 + teams that outlasted it). */
   private teamOutAt = new Map<number, number>();
+  /** humans who left a started match: kept for the result rows (rewards) and the end-of-match scoreboard */
+  private departed = new Map<string, Combatant>();
   private humansOutAt = 0;
   zoneOverride: (() => { radius: number; centerX: number; centerY: number; dps: number } | null) | null = null;
 
@@ -328,6 +352,7 @@ export class MatchWorld {
     this.onEvent = opts.onEvent;
     this.spawnPoints = opts.spawnPoints;
     this.floorAt = opts.floorAt;
+    this.concealedFn = opts.concealed;
     this.createdAtMs = this.now();
     this.phaseStartedAtMs = this.createdAtMs;
     this.startAtMs = this.createdAtMs + this.rules.countdownMs;
@@ -395,6 +420,11 @@ export class MatchWorld {
 
   private spawnPoints?: () => number[][];
   private floorAt?: (x: number, y: number) => number | null;
+  private concealedFn?: MatchWorldOptions["concealed"];
+  /** `b` is hidden from `a` by brush (feet z; capsule centres are CAPSULE_HALF above the feet). */
+  private isConcealed(a: Combatant, b: Combatant): boolean {
+    return !!this.concealedFn?.({ x: a.x, y: a.y, z: a.z - CAPSULE_HALF, team: a.team }, { x: b.x, y: b.y, z: b.z - CAPSULE_HALF, team: b.team, lastAttackMs: b.lastAttackMs });
+  }
   private makeCombatantAt(id: string, name: string, team: number, heroId: string | undefined, isBot: boolean, index: number, x: number, y: number, z: number): Combatant {
     const saved = this.spawnPoints; this.spawnPoints = undefined;
     const c = this.makeCombatant(id, name, team, heroId, isBot, index);
@@ -403,6 +433,7 @@ export class MatchWorld {
     return c;
   }
   private makeCombatant(id: string, name: string, team: number, heroId: string | undefined, isBot: boolean, index: number): Combatant {
+    heroId = canonicalHeroId(heroId);
     // Sunflower spread over the whole drop disk: ~2,400 units between neighbours at 36 players,
     // well outside BOT_ENGAGE_RANGE, so nobody starts in a fight.
     const n = Math.max(1, this.rules.maxPlayers);
@@ -437,6 +468,15 @@ export class MatchWorld {
   }
 
   removePlayer(id: string) {
+    const c = this.combatants.get(id);
+    // A human who leaves a started match (died and went back to the lobby, quit, crashed) keeps a result row, so the
+    // backend still pays their rewards; leaving alive counts as being out at that moment.
+    if (c && !c.isBot && this.started && !this.endedAtMs) {
+      c.alive = false;
+      this.departed.set(id, c);
+      if (this.rules.respawnMs < 0 && !this.rules.roundsToWin && !this.teamOutAt.has(c.team)
+        && !Array.from(this.combatants.values()).some((o) => o !== c && o.team === c.team && o.alive)) this.teamOutAt.set(c.team, this.now());
+    }
     if (!this.combatants.delete(id)) return;
     this.emit({ t: this.now(), type: "player_left", id });
     this.checkWin("player_left");
@@ -465,7 +505,16 @@ export class MatchWorld {
     for (const [id, c] of this.combatants) if (c.isBot && !ids.has(id)) this.combatants.delete(id); // drop free-fill bots
     for (const m of members) {
       const existing = this.combatants.get(m.id);
-      if (existing) { existing.team = m.team; if (m.heroId) existing.heroId = m.heroId; existing.name = m.name || existing.name; continue; }
+      if (existing) {
+        existing.team = m.team; existing.name = m.name || existing.name;
+        const hid = canonicalHeroId(m.heroId);
+        if (hid && hid !== existing.heroId) {
+          existing.heroId = hid;
+          // a hero swap before the start re-rolls that hero's HP (the old hero's, or the 220 fallback, otherwise stuck)
+          if (!this.started) { existing.maxHp = HERO_HP[hid.replace(/^Hero:/, "")] ?? this.rules.hp; existing.hp = existing.maxHp; }
+        }
+        continue;
+      }
       if (!m.isBot) continue; // humans are seated when they connect
       this.combatants.set(m.id, this.makeCombatant(m.id, m.name, m.team, m.heroId, true, this.combatants.size));
     }
@@ -554,7 +603,7 @@ export class MatchWorld {
     if (s.grounded && !c.isBot && c.alive && this.rules.objective) this.ensureObjective()?.anchor(c.team, s.x, s.y, s.z, s.yaw);
   }
 
-  requestAbility(id: string, abilityId: string): { ok: boolean; reason?: string } {
+  requestAbility(id: string, abilityId: string, aim?: HumanAim): { ok: boolean; reason?: string } {
     const c = this.combatants.get(id);
     if (!c || !c.alive || this.phaseRaw !== "playing") return { ok: false, reason: "unavailable" };
     const def = this.rules.abilities.find((a) => a.id === abilityId) || this.rules.abilities[0];
@@ -564,7 +613,10 @@ export class MatchWorld {
     if (c.mana < def.manaCost) return { ok: false, reason: "mana" };
     c.mana -= def.manaCost;
     c.cooldowns[def.id] = now + def.cooldownMs;
-    this.emit({ t: now, type: "ability", id: c.id, ability: def.id, ok: true });
+    if (def.damage > 0) c.lastAttackMs = now;
+    // targets first, so the event can name who the cast flew at (server.ts opens a bot's ability projectile toward it)
+    const targets = def.damage > 0 ? (c.isBot ? this.targetsInCone(c, def.range, def.radius) : this.humanTargets(c, def, aim)) : [];
+    this.emit({ t: now, type: "ability", id: c.id, ability: def.id, ok: true, target: targets[0]?.id ?? null });
 
     if (def.dash > 0) {
       const rad = (c.yaw * Math.PI) / 180;
@@ -578,7 +630,6 @@ export class MatchWorld {
     if (def.damage > 0) {
       // Humans: the yaw in ServerMovePacked is the camera/control yaw of a top-down game, not the attack direction,
       // so aim at the nearest enemies in reach instead (melee heroes short reach, others mid).
-      const targets = c.isBot ? this.targetsInCone(c, def.range, def.radius) : this.humanTargets(c, def);
       for (const target of targets) {
         this.applyDamage(c, target, def.damage, def.id);
         if (!target.alive) break;
@@ -587,14 +638,45 @@ export class MatchWorld {
     return { ok: true };
   }
 
-  private humanTargets(c: Combatant, def: AbilityDef): Combatant[] {
+  private humanTargets(c: Combatant, def: AbilityDef, aim?: HumanAim): Combatant[] {
     const hero = c.heroId.replace(/^Hero:/, "");
-    const reach = MELEE_HEROES.has(hero) ? HUMAN_MELEE_REACH : HUMAN_RANGED_REACH;
+    const melee = MELEE_HEROES.has(hero);
+    const reach = melee ? HUMAN_MELEE_REACH : HUMAN_RANGED_REACH;
     const r = def.id === "primary" ? reach : Math.max(reach, Math.min(def.range, HUMAN_RANGED_REACH)) + def.radius * 0.5;
-    const out = this.all().filter((e) => e.alive && e !== c && e.team !== c.team && Math.hypot(e.x - c.x, e.y - c.y) <= r);
+    const enemy = (e: Combatant) => e.alive && e !== c && e.team !== c.team;
+    // explicit targets from the client's own target data (actor-targeted spells): trust them within a generous range
+    if (aim?.targetIds?.length) {
+      const hit = aim.targetIds.map((t) => this.combatants.get(t)).filter((e): e is Combatant => !!e && enemy(e) && Math.hypot(e.x - c.x, e.y - c.y) <= r * 1.5);
+      if (hit.length) return def.radius > 0 ? hit : hit.slice(0, 1);
+    }
+    // AoE at the cursor point
+    if (aim?.point && def.radius > 0 && Math.hypot(aim.point[0] - c.x, aim.point[1] - c.y) <= r + def.radius) {
+      const rad = def.radius + HUMAN_HIT_SLOP;
+      const out = this.all().filter((e) => enemy(e) && Math.hypot(e.x - aim.point![0], e.y - aim.point![1]) <= rad);
+      if (out.length) return out;
+    }
+    // aimed shot: the enemy nearest along the aim ray within a hit corridor (wider for melee swings)
+    if (aim?.yaw !== undefined && Number.isFinite(aim.yaw)) {
+      const a = (aim.yaw * Math.PI) / 180, fx = Math.cos(a), fy = Math.sin(a);
+      const corridor = melee ? HUMAN_MELEE_CORRIDOR : HUMAN_HIT_CORRIDOR;
+      const along = this.all().filter(enemy).map((e) => {
+        const dx = e.x - c.x, dy = e.y - c.y, t = dx * fx + dy * fy, perp = Math.abs(dx * fy - dy * fx);
+        return { e, t, perp, d: Math.hypot(dx, dy) };
+      }).filter((h) => (h.d < 140 || (h.t > 0 && h.perp <= corridor + h.t * 0.06)) && h.d <= r * (melee ? 1 : 1.35));
+      along.sort((x, y) => x.t - y.t);
+      if (along.length) return def.radius > 0 ? along.map((h) => h.e) : [along[0]!.e];
+      if (AIM_STRICT) return [];
+      // the aim decode is not verified against every hero's target struct: a miss still lands on an enemy right next to the hero
+      const close = this.all().filter((e) => enemy(e) && Math.hypot(e.x - c.x, e.y - c.y) <= reach * 0.45);
+      close.sort((x, y) => Math.hypot(x.x - c.x, x.y - c.y) - Math.hypot(y.x - c.x, y.y - c.y));
+      return close.slice(0, 1);
+    }
+    // no aim at all: nearest enemies in reach
+    const out = this.all().filter((e) => enemy(e) && Math.hypot(e.x - c.x, e.y - c.y) <= r);
     out.sort((a, b) => Math.hypot(a.x - c.x, a.y - c.y) - Math.hypot(b.x - c.x, b.y - c.y));
     return def.radius > 0 ? out : out.slice(0, 1);
   }
+
 
   private targetsInCone(source: Combatant, range: number, radius: number): Combatant[] {
     const rad = (source.yaw * Math.PI) / 180;
@@ -603,6 +685,7 @@ export class MatchWorld {
     for (const c of this.combatants.values()) {
       if (c === source || !c.alive || c.team === source.team) continue;
       if (source.isBot && !c.isBot && !BOTS_HIT_HUMANS) continue;
+      if (source.isBot && this.isConcealed(source, c)) continue; // bots cannot hit what brush hides
       const dx = c.x - source.x, dy = c.y - source.y;
       const dist = Math.hypot(dx, dy);
       if (radius > 0) {
@@ -625,11 +708,12 @@ export class MatchWorld {
     if (source?.isBot && !target.isBot) amount *= this.rules.botVsHumanDamageScale ?? BOT_VS_HUMAN_DMG;
     // small arenas: bot-vs-bot fights at full damage end a whole round in seconds before a human acts
     if (source?.isBot && target.isBot) amount *= this.rules.botVsBotDamageScale ?? 1;
-    let remaining = amount;
+    let remaining = amount, shieldDamage = 0;
     if (target.shield > 0) {
       const absorbed = Math.min(target.shield, remaining);
       target.shield -= absorbed;
       remaining -= absorbed;
+      shieldDamage = absorbed;
     }
     target.hp -= remaining;
     target.damageTaken += amount;
@@ -638,9 +722,8 @@ export class MatchWorld {
       target.recentDamage.push({ by: source.id, atMs: this.now(), amount });
       if (target.recentDamage.length > 8) target.recentDamage.shift();
     }
-    if (ability !== "zone") {
-      this.emit({ t: this.now(), type: "damage", source: source?.id || "zone", target: target.id, amount, hp: Math.max(0, target.hp), ability });
-    }
+    // storm ticks emit too, so a human's HP bar drains in the storm (server.ts coalesces the push and sends no damage notify for it)
+    this.emit({ t: this.now(), type: "damage", source: source?.id || "zone", target: target.id, amount, hp: Math.max(0, target.hp), ability, shieldDamage, killed: target.hp <= 0 });
     if (target.hp <= 0) this.kill(source, target, ability);
   }
 
@@ -693,7 +776,7 @@ export class MatchWorld {
   teamPlacement(team: number): number {
     if (this.winner === team) return 1;
     const out = this.teamOutAt.get(team);
-    const teams = new Set(Array.from(this.combatants.values()).map((c) => c.team));
+    const teams = new Set([...this.combatants.values(), ...this.departed.values()].map((c) => c.team));
     let better = 0;
     for (const t of teams) {
       if (t === team) continue;
@@ -811,12 +894,13 @@ export class MatchWorld {
       c.mana = Math.min(c.maxMana, c.mana + this.rules.manaRegenPerSec * dt);
 
       if (c.input.fire && now - c.lastFireMs >= this.rules.shot.cooldownMs) {
-        c.lastFireMs = now;
+        c.lastFireMs = now; c.lastAttackMs = now;
         const def = this.rules.abilities[0];
         const targets = this.targetsInCone(c, this.rules.shot.range, 0);
         if (targets[0]) {
           const spread = (this.rng() - 0.5) * this.rules.shot.spreadDeg * 2;
           const hit = c.isBot ? this.rng() < this.botHitChance(c, targets[0]) : Math.abs(spread) < 2.1;
+          this.emit({ t: now, type: "shot", id: c.id, target: targets[0].id, hit });
           if (hit) this.applyDamage(c, targets[0], def?.damage || this.rules.shot.damage, "primary");
         }
       }
@@ -992,6 +1076,7 @@ export class MatchWorld {
     const mateTargets = new Set(this.all().filter((m) => m.isBot && m.team === c.team && m !== c).map((m) => this.brains.get(m.id)?.targetId));
     for (const e of this.combatants.values()) {
       if (!this.canTarget(c, e, now)) continue;
+      if (this.isConcealed(c, e)) continue; // no target acquisition through brush
       const d = Math.hypot(e.x - c.x, e.y - c.y);
       const attacker = c.recentDamage.some((r) => r.by === e.id && now - r.atMs < 5000);
       if (d > sight && !attacker) continue;
@@ -1309,8 +1394,14 @@ export class MatchWorld {
     };
   }
 
+  /** Every combatant (bots included, departed humans kept) for the end-of-match stats RPC. */
+  scoreboard() {
+    return [...this.combatants.values(), ...[...this.departed.values()].filter((d) => !this.combatants.has(d.id))]
+      .map((c) => ({ id: c.id, kills: c.kills, damageDealt: Math.round(c.damageDealt), healing: 0, damageTaken: Math.round(c.damageTaken) }));
+  }
+
   get result() {
-    const rows = Array.from(this.combatants.values())
+    const rows = [...this.combatants.values(), ...[...this.departed.values()].filter((d) => !this.combatants.has(d.id))]
       .sort((a, b) => (b.score - a.score) || (b.kills - a.kills) || (a.deaths - b.deaths));
     return {
       matchId: this.matchId,

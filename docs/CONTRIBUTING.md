@@ -1,5 +1,21 @@
 # Contributing
 
+## Start here
+
+1. Read [ARCHITECTURE.md](ARCHITECTURE.md) (the pieces) and [CODE-GUIDE.md](CODE-GUIDE.md) (what every file does, how
+   the match server talks to the game, channel/GUID maps, recipes, traps).
+2. `bun run setup` against your own 2.0.4 install, then `bun start`, `bun run proxy`, `bun run match`.
+3. `bun run check` — every gate must pass before and after your change.
+
+## Workflow
+
+- Branch from `main`, one topic per pull request, a short description of **what changed and how you checked it**:
+  which gates, and whether you ran it against the real client (and what the client log said).
+- New behaviour gets a gate (or a case in an existing one) under `tools/test/`. `tools/test/match/check-breach-e2e.ts`
+  shows how to test a match-server change over the real protocol without the game.
+- Mark guesses as guesses in the module header (`measured` vs `ours`). A wrong "fact" in a comment costs the next
+  person days.
+
 ## Licence of contributions
 
 By contributing you agree your contribution is licensed under the repository licence (PolyForm
@@ -31,3 +47,18 @@ and describe the response shape the client needed — not dumps of game files.
 
 TypeScript on Bun, no runtime dependencies. Keep handlers small, match field names exactly, accept
 PascalCase and camelCase request bodies (`pick()` in `server/lib/http.ts`).
+
+## Brush data
+
+`match/brush.ts` hides units standing in bushes, but bush placements are data from the game's map files, so none ship
+(rule 2). The match server reads them from your install's data folder if they are there:
+
+```
+<REVIVE_DATA_DIR>/match/brush-breach.json      (or set LOKI_BRUSH_DIR)
+{ "clumps": [[x, y, z, scale, tall], ...] }    one row per BP_Brush* actor in LVL_SkylandsBreach; tall = 1 for BP_BrushTall*
+```
+
+Without the file nothing is concealed and everything else behaves the same. A setup-time generator that reads the
+placements from your own paks (like the catalog generators in `tools/gen/`) would be a welcome contribution; until
+then the file has to come from your own extraction.
+

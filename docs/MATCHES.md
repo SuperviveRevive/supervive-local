@@ -36,7 +36,14 @@ recordings — no capture files, packet dumps or replayed recorded bytes are in 
 - World loot boxes, shops and wallet, death boxes, basecamps (capture points), objectives for the
   non-Breach modes (Domination, Battlefield, PrismaBank…), mode profiles and round phases.
 - Abilities: the server-side ability system wire (grants, activation, prediction keys, kill feed), other
-  players' cast animations.
+  players' cast animations, **aimed hits** from the client's target data (and held weapons).
+- **Projectiles:** other players' and bots' shots and bot ability casts are real projectile actors; ranged heroes whose
+  basic attack is hitscan get a stand-in shot so nothing is invisible.
+- **Damage numbers / hit markers** (`ClientNotifyDamageDealt` / `ClientNotifyDamageTaken`), HP bars that drain in the storm,
+  and the kill feed naming the human killer.
+- **Brush:** units in bushes are hidden from enemies and from bots (needs brush data from your install,
+  [CONTRIBUTING.md](CONTRIBUTING.md#brush-data)).
+- Plain Breach bots fight from the first second (no aggro timer).
 
 ## Known limits — read before you play
 
@@ -61,6 +68,9 @@ recordings — no capture files, packet dumps or replayed recorded bytes are in 
 | `tools/test/match/check-ue-match.ts` | match simulation: bots, teams, movement, abilities, combat, storm, respawn, win conditions, round phases |
 | `tools/test/match/check-objectives.ts`, `check-modes.ts` | every objective mode and mode profile |
 | `tools/test/match/check-kits.ts` | every hunter resolves to a kit |
+| `tools/test/match/check-projectiles.ts` | projectile tables, hero lookups, encoder, slot ring, aim |
+| `tools/test/match/check-brush.ts` | brush lookup and concealment rule; a bot never hits a human hidden in brush |
+| `tools/test/match/check-breach-e2e.ts` | a whole Breach match over the real protocol with two headless clients: drop, shots, projectiles, damage numbers, kill feed, winner, result |
 
 ## Data tables
 

@@ -23,6 +23,8 @@ const heroCdoGuid = (i: number) => GUID.HeroBase + BigInt(i) * 4n + 2n;
 import { MatchWorld, type Combatant, type MatchEvent, type MatchRules } from "./match.ts";
 import { loadServerConfig, type ServerConfig } from "./config.ts";
 import { rpcHandles, detectRpcCalls, abilityIdForSpec } from "./abilities.ts";
+import * as Proj from "./projectiles.ts";
+import * as Brush from "./brush.ts";
 import * as CastVis from "./castvis.ts";
 import { HERO_FIELD, HERO_FIELD_MAX, MOVE_MODE, readRpcFields, decodeServerMovePacked, writeMoveResponse, type ClientMove, type MoveCorrection } from "./movement.ts";
 import { spawnPointFor, hasSpawnPoints, nearestFloor, landingFloor, floorSpawnList, floorAt, learnFloor, setModeSpawns, FFA_SPAWNS } from "./spawnpoints.ts";
@@ -221,6 +223,20 @@ const REP_SIM_TS = process.env.LOKI_REP_SIM_TS !== "0";
 const REP_SIM_MOVEMODE = process.env.LOKI_REP_SIM_MOVEMODE !== "0";
 const CAST_MONTAGE = process.env.LOKI_CAST_MONTAGE !== "0";
 const CAST_RANGE = Number(process.env.LOKI_CAST_RANGE || 9000);
+/** Damage numbers / hit markers (PC 116 ClientNotifyDamageDealt / 117 ClientNotifyDamageTaken), one per hit, unreliable by
+ *  default (a reliable RPC per hit can overflow the PC channel's reliable buffer during held weapons). */
+const DMG_NOTIFY = process.env.LOKI_DMG_NOTIFY !== "0";
+const DMG_NOTIFY_RELIABLE = process.env.LOKI_DMG_NOTIFY_RELIABLE === "1";
+/** Aimed human casts: the ASC target data (field 48) may trail the activate (50) by a few ms; held weapons tick the sim. */
+const AIM_LOG = process.env.LOKI_AIM_LOG !== "0";
+const AIM_WAIT_MS = Number(process.env.LOKI_AIM_WAIT_MS || 60);
+const HELD_RE = new RegExp(process.env.LOKI_HELD_RE || "FullAuto|Flamethrower|Beam|Laser|Channel|Spray|Stream|Minigun|Gatling", "i");
+const HOLD_TICK_MS = Number(process.env.LOKI_HOLD_TICK_MS || 260);
+const HOLD_MAX_MS = Number(process.env.LOKI_HOLD_MAX_MS || 3000);
+/** Plain Breach (no mode profile): bots fight from the first second (no grace / staggered aggro). */
+const BREACH_RULES: Partial<MatchRules> = {
+  botGraceMs: Number(process.env.LOKI_BREACH_BOT_GRACE_MS || 0), botAggroSpreadMs: Number(process.env.LOKI_BREACH_BOT_AGGRO_SPREAD_MS || 0),
+};
 const CAST_DUMP = process.env.LOKI_CAST_DUMP || "";
 const LIVING_STATE_HANDLE = Number(process.env.LOKI_LIVING_HANDLE || 64);
 function livingStateEntry(state: number): [NetField, (w: BitWriter) => void] {
@@ -342,6 +358,8 @@ class UEConn {
   /** Which heroes this connection may see: retail spawns none at join, the own team at Combat, the rest later. */
   heroGate: "all" | "team" | "none" = "all";
   visSetId = 0;
+  /** what the client currently has in LokiPlayerState.VisibleUnits (chained deltas, sendVisibleSet) */
+  visSet?: Set<bigint>;
   trainsSent?: boolean;
   airdoosSent?: boolean;
   /** [zone] storm state already on this connection */
@@ -468,7 +486,7 @@ export class UEGameServer {
       ...this.config.rules,
       maxPlayers: this.options.maxPlayers,
       matchId: this.currentMatchId || this.serverId,
-    }, { onEvent: (event) => this.onMatchEvent(event), gameModeType: mode.gameModeType, spawnPoints: () => floorSpawnList(this.currentMap), floorAt: (x, y) => floorAt(this.currentMap, x, y) });
+    }, { onEvent: (event) => this.onMatchEvent(event), gameModeType: mode.gameModeType, spawnPoints: () => floorSpawnList(this.currentMap), floorAt: (x, y) => floorAt(this.currentMap, x, y), concealed: (o, t) => Brush.concealed(this.currentMap, o, t) });
     this.applyModeProfile();
     this.setupZone();
   }
@@ -624,7 +642,7 @@ export class UEGameServer {
     if (event.type === "kill" && process.env.LOKI_KILLFEED !== "0") this.sendKillFeed(event);
     if (event.type === "kill") this.armory?.onKill(event.killer, event.victim); // [armory] hook: kill gold
     if (event.type === "kill" && this.interact && /LVL_SkylandsBreach$/.test(this.currentMap)) {
-      const v = this.players.get(event.victim);
+      const v = this.playerById(event.victim);
       if (v && v.spawned) {
         const vc = [...this.conns.values()].find((c) => this.key(c.addr) === v.connKey);
         this.interact.endInteraction(vc, v);
@@ -632,12 +650,27 @@ export class UEGameServer {
       }
     }
     if (event.type === "ability" && event.ok) {
-      const bot = this.players.get(event.id);
+      const bot = this.playerById(event.id);
       const inputId = SIM_INPUT[event.ability];
       if (bot?.isBot && inputId !== undefined) this.broadcastCastMontage(bot, CastVis.montageForInput(heroBlueprint(bot.heroId).id, inputId), event.ability);
+      // bot ranged casts (bolt / barrage) fly a real projectile at their target, not just the cast animation
+      if (bot?.isBot && (event.ability === "bolt" || event.ability === "barrage") && process.env.LOKI_BOT_ABILITY_PROJ !== "0")
+        this.spawnShot(bot, event.target ? this.playerById(event.target) ?? null : null, event.ability, true);
+    }
+    if (event.type === "shot") {
+      const shooter = this.playerById(event.id);
+      // bots only: a human's primary is opened from its ServerTryActivateAbility (its own client already drew it)
+      if (shooter?.isBot) {
+        this.spawnShot(shooter, event.target ? this.playerById(event.target) ?? null : null, "primary");
+        const last = this.lastShotMontage.get(shooter.id) ?? 0;
+        if (Date.now() - last >= Number(process.env.LOKI_SHOT_MONTAGE_MS || 600)) {
+          this.lastShotMontage.set(shooter.id, Date.now());
+          this.broadcastCastMontage(shooter, CastVis.montageForInput(heroBlueprint(shooter.heroId).id, 3), "primary");
+        }
+      }
     }
     if (event.type === "kill" && process.env.LOKI_REP_LIVING !== "0" && process.env.LOKI_REP_DEATH_HIDE === "0") {
-      const victim = this.players.get(event.victim);
+      const victim = this.playerById(event.victim);
       if (victim) for (const conn of this.conns.values()) {
         if (conn.state !== "joined" || !conn.channels.has(victim.channel + 1)) continue;
         const payload = new BitWriter(64);
@@ -645,13 +678,14 @@ export class UEGameServer {
         this.sendBunch(conn, (w) => writeContentBlock(w, true, true, payload.buffer(), payload.bits), { ch: victim.channel + 1, reliable: true, nameIndex: EChannelName.Actor });
       }
     }
+    if (event.type === "damage" && DMG_NOTIFY) this.sendDamageNotify(event);
     if (event.type === "damage" && REP_CARRIER) {
       // coalesce health pushes per target (sim ticks fast); syncMatchState has copied hp by the time this fires
       if (!this.hpDirty.has(event.target)) {
         this.hpDirty.add(event.target);
         setTimeout(() => {
           this.hpDirty.delete(event.target);
-          const pl = this.players.get(event.target);
+          const pl = this.playerById(event.target);
           if (pl) for (const conn of this.conns.values()) if (conn.state === "joined") this.sendCarrierHealth(conn, pl);
         }, 120);
       }
@@ -661,7 +695,7 @@ export class UEGameServer {
       const id = event.type === "kill" ? event.victim : event.id;
       const dead = event.type === "kill";
       setTimeout(() => {
-        const pl = this.players.get(id);
+        const pl = this.playerById(id);
         if (!pl) return;
         for (const conn of this.conns.values()) {
           if (conn.state !== "joined" || !conn.channels.has(pl.channel + 1)) continue;
@@ -685,7 +719,7 @@ export class UEGameServer {
       // syncMatchState copies alive/kills/deaths from the sim; push both rows after it ran.
       setTimeout(() => {
         for (const id of [event.victim, event.killer]) {
-          const pl = this.players.get(id);
+          const pl = this.playerById(id);
           if (pl) for (const conn of this.conns.values()) if (conn.state === "joined") { this.sendStats(conn, pl, false); if (REP_CARRIER) this.sendCarrierHealth(conn, pl); }
         }
       }, 50);
@@ -694,7 +728,32 @@ export class UEGameServer {
       // Retail end (flow 7038 780.40): GameState bGetPreventWeaponFire 1 + WinningTeam/WinningPawn, PlayerState
       // BattleRoyalePlayerPhase PostGame (4), bGetPreventMovement 1 ten seconds later, the client leaves ~20 s after.
       this.sendMatchEnd(event.winner);
-      setTimeout(() => void this.postMatchResult(), Number(process.env.LOKI_END_DELAY_MS || 15_000));
+      // Retail: end props -> end stats ~0.5 s later -> ClientPlatformDisconnect(true) ~21 s later, so the victory /
+      // placement screen runs ~21 s. The backend's complete is what pulls the client to the lobby, so it goes after.
+      // Capture id + world now: the last human usually leaves inside the delay, and a reset world would post the
+      // wrong match id with an empty result.
+      const endKey = this.currentMatchId || this.match.matchId, endWorld = this.match;
+      setTimeout(() => void this.postMatchResult(endKey, endWorld), Number(process.env.LOKI_END_DELAY_MS || 22_000));
+    }
+    if (event.type === "kill" && this.match.rules.respawnMs < 0 && !this.match.rules.roundsToWin && process.env.LOKI_ELIM_POSTGAME !== "0") {
+      // Elimination: once a human's whole team is out, move them to PostGame (placement screen + stats) while the
+      // match goes on. The last-human case also ends the match (match.ts humans_out), which repeats this harmlessly.
+      const v = this.playerById(event.victim);
+      if (v && !v.isBot) {
+        const world = this.match;
+        setTimeout(() => {
+          if (world !== this.match || !world.isStarted) return;
+          if (world.all().some((c) => c.team === v.team && c.alive)) return;
+          for (const h of this.players.values()) {
+            if (h.isBot || h.team !== v.team) continue;
+            const conn = this.conns.get(h.connKey);
+            if (conn?.state !== "joined") continue;
+            this.sendPsProps(conn, h, [this.val(SV_CLASS.playerState, "BattleRoyalePlayerPhase", 4)]);
+            this.sendEndStats(conn, world);
+            this.log(`[match] ${h.id} team ${v.team} eliminated -> PostGame`);
+          }
+        }, 100);
+      }
     }
   }
 
@@ -711,7 +770,45 @@ export class UEGameServer {
       for (const p of this.players.values()) if (p.connKey === this.key(conn.addr)) this.sendPsProps(conn, p, [this.val(P, "BattleRoyalePlayerPhase", 4)]);
       setTimeout(() => { if (this.conns.has(this.key(conn.addr))) this.sendGsProps(conn, [this.val(G, "bGetPreventMovement", true)]); }, 10_000);
     }
+    const world = this.match;
+    setTimeout(() => {
+      for (const conn of this.conns.values()) if (conn.state === "joined") this.sendEndStats(conn, world);
+    }, Number(process.env.LOKI_END_STATS_MS || 500));
+    setTimeout(() => {
+      for (const conn of this.conns.values()) {
+        if (conn.state !== "joined") continue;
+        for (const p of this.players.values()) if (p.connKey === this.key(conn.addr))
+          this.sendPcRpc(conn, p, "ClientPlatformDisconnect(true)", Gas.PC.ClientPlatformDisconnect, (w) => w.bit(true));
+      }
+    }, Number(process.env.LOKI_END_DISCONNECT_MS || 21_000));
     this.log(`[match] end screen winner=${winner}`);
+  }
+
+  /** End-of-match stats (scoreboard tabs): Comp_PlayerController_Stats RPC field 3 (bound 4), reliable, on the owner's
+   *  PC channel. Param: [1][uint16 ncat], then per category [FString stat][uint16 n] + n x [FString playerId][float],
+   *  rows sorted descending; ids are the roster ids (ParticipantMatchStartDetails.ID: user id, bot id). */
+  private sendEndStats(conn: UEConn, world: MatchWorld) {
+    if (process.env.LOKI_END_STATS === "0") return;
+    const owner = [...this.players.values()].find((p) => !p.isBot && p.connKey === this.key(conn.addr));
+    if (!owner) return;
+    const rows = world.scoreboard();
+    const cats: Array<[string, (r: (typeof rows)[number]) => number]> = [
+      ["knocks", (r) => r.kills], ["hero_damage", (r) => r.damageDealt], ["hero_healing", (r) => r.healing], ["damage_taken", (r) => r.damageTaken],
+    ];
+    const pay = new BitWriter(8192);
+    pay.bit(true); pay.uint16(cats.length);
+    for (const [name, get] of cats) {
+      const list = rows.map((r) => [r.id, get(r)] as const).sort((a, b) => b[1] - a[1]);
+      pay.fstring(name); pay.uint16(list.length);
+      for (const [pid, v] of list) { pay.fstring(pid); pay.float(v); }
+    }
+    const guid = 0xa9000n + BigInt(this.statsOrdinal(owner)) * 4n;
+    const exports: GuidExport[] = [];
+    if (!conn.exportedGuids.has(guid)) { conn.exportedGuids.add(guid); exports.push({ guid, path: "Comp_PlayerController_Stats", outer: owner.pcGuid, noLoad: true }); }
+    const f = Gas.field(3, 4, pay);
+    this.sendBunch(conn, (w) => this.writeStableBlock(w, guid, false, f),
+      { ch: owner.channel, reliable: true, nameIndex: EChannelName.Actor, exports: exports.length ? exports : undefined });
+    this.log(`[match] end stats -> ${owner.id} rows=${rows.length} bits=${pay.bits}`);
   }
 
   private syncMatchState() {
@@ -753,11 +850,10 @@ export class UEGameServer {
     }
   }
 
-  private async postMatchResult() {
-    const key = this.currentMatchId || this.match.matchId;
+  private async postMatchResult(key = this.currentMatchId || this.match.matchId, world: MatchWorld = this.match) {
     if (!this.config.autoComplete || !key || this.postedResults.has(key)) return;
     this.postedResults.add(key);
-    const result = this.match.result;
+    const result = world.result;
     try {
       const res = await fetch(`${this.options.backendUrl}/core-game/matches/${encodeURIComponent(key)}/complete`, {
         method: "POST",
@@ -1158,12 +1254,60 @@ export class UEGameServer {
       for (const g of opts.mustBeMapped) writeNetGuid(payload, g);
     }
     body(payload);
+    // over-MTU bunch (e.g. the end-of-match stats RPC with a full lobby): the client drops it as "Malformed_Packet:
+    // bytes > max MTU" and the resends jam the reliable channel, so split it into UE partials
+    if (payload.bits > RETAIL_PIECE_BITS && process.env.LOKI_SPLIT_BUNCHES !== "0") {
+      this.sendSplitBunch(conn, opts, body);
+      return new Uint8Array(0);
+    }
     bunch.data = payload.buffer();
     bunch.bits = payload.bits;
     if (conn.txLogged++ < 60) this.log(`[ue] tx ch=${opts.ch} seq=${bunch.chSequence} rel=${bunch.bReliable ? 1 : 0} open=${bunch.bOpen ? 1 : 0} close=${bunch.bClose ? 1 : 0} bits=${bunch.bits} outSeq=${conn.seqOut} ack=${conn.seqIn}`);
     if (conn.batch) { this.batchBunch(conn, bunch); return new Uint8Array(0); }
     writeBunch(bunch, w, conn.wire === "real");
     return this.endPacket(conn, w, bunch.bReliable ? [bunch] : undefined);
+  }
+
+  /** A logical bunch too big for one packet, as UE partials: export-only pieces first, then the data (must-be-mapped
+   *  list + body) in byte-aligned slices (the last may be ragged). bOpen on the first piece, bClose on the last. */
+  private sendSplitBunch(conn: UEConn, opts: { ch: number; open?: boolean; close?: boolean; reliable?: boolean; nameIndex?: number;
+    exports?: GuidExport[]; mustBeMapped?: bigint[] }, body: (w: BitWriter) => void) {
+    const pieces: Array<{ exp: boolean; must: boolean; data: Uint8Array; bits: number }> = [];
+    if (opts.exports?.length) {
+      const ex = new BitWriter(4096);
+      writeNetGuidExportSection(ex, opts.exports);
+      pieces.push({ exp: true, must: false, data: ex.buffer(), bits: ex.bits });
+    }
+    const d = new BitWriter(8192);
+    if (opts.mustBeMapped?.length) { d.uint16(opts.mustBeMapped.length); for (const g of opts.mustBeMapped) writeNetGuid(d, g); }
+    body(d);
+    const data = d.buffer(), total = d.bits, step = RETAIL_PIECE_BITS - (RETAIL_PIECE_BITS % 8);
+    for (let off = 0, first = true; off < total; first = false) {
+      const n = Math.min(step, total - off);
+      pieces.push({ exp: false, must: first && !!opts.mustBeMapped?.length, data: sliceBits(data, off, n), bits: n });
+      off += n;
+    }
+    pieces.forEach((pc, i) => {
+      const w = this.beginPacket(conn);
+      const bunch = newBunch();
+      bunch.chIndex = opts.ch;
+      bunch.bOpen = !!opts.open && i === 0;
+      bunch.bClose = !!opts.close && i === pieces.length - 1;
+      bunch.closeReason = DESTROYED;
+      bunch.bReliable = opts.reliable !== false;
+      bunch.chNameIndex = opts.nameIndex ?? EChannelName.Actor;
+      bunch.bHasPackageMapExports = pc.exp;
+      bunch.bHasMustBeMappedGUIDs = pc.must;
+      bunch.bPartial = true;
+      bunch.bPartialInitial = i === 0;
+      bunch.bPartialFinal = i === pieces.length - 1;
+      if (bunch.bReliable) bunch.chSequence = conn.nextReliable(opts.ch);
+      bunch.data = pc.data; bunch.bits = pc.bits;
+      if (conn.batch) { this.batchBunch(conn, bunch); return; }
+      writeBunch(bunch, w, conn.wire === "real");
+      this.endPacket(conn, w, bunch.bReliable ? [bunch] : undefined);
+    });
+    this.log(`[ue] split bunch ch=${opts.ch} -> ${pieces.length} partials (${total} data bits)`);
   }
 
   /** Appends one bunch to the connection's open coalescing packet, flushing first if it would not fit. */
@@ -1646,6 +1790,7 @@ export class UEGameServer {
       }
     }
     this.conns.delete(key);
+    this.proj.dropConn(conn);
     if (this.conns.size === 0) { if (!replaced) this.resetWorld(); return; }
     for (const p of gone) this.despawnPlayer(p);
   }
@@ -1684,7 +1829,7 @@ export class UEGameServer {
       ...this.config.rules,
       maxPlayers: this.options.maxPlayers,
       matchId: this.currentMatchId || this.serverId,
-    }, { onEvent: (event) => this.onMatchEvent(event), gameModeType: mode.gameModeType, spawnPoints: () => floorSpawnList(this.currentMap), floorAt: (x, y) => floorAt(this.currentMap, x, y) });
+    }, { onEvent: (event) => this.onMatchEvent(event), gameModeType: mode.gameModeType, spawnPoints: () => floorSpawnList(this.currentMap), floorAt: (x, y) => floorAt(this.currentMap, x, y), concealed: (o, t) => Brush.concealed(this.currentMap, o, t) });
     this.applyModeProfile();
     this.setupZone();
     this.retail = undefined;
@@ -1933,7 +2078,13 @@ export class UEGameServer {
     //    selector's MyAbilitySystem (OnAvatarSet) — an instance arriving before it has no avatar.
     if (GAS_ACTOR_INFO) {
       const ai = new BitWriter(192);
-      this.propPayload(ai, [rawField(7, "OwnerActor", (w) => writeNetGuid(w, carrierGuid(ord))), rawField(8, "AvatarActor", (w) => writeNetGuid(w, p.actorGuid))]);
+      // h4 SpawnedAttributes [AttributeSet, AttributeSetHealth]: retail's carrier ASC opens with it. Without it the owner's
+      // ASC never registers the health set, so the local HUD health bar never moves (other heroes' overhead bars read the
+      // set directly and do). LOKI_ASC_SPAWNED_ATTRS=0 drops it.
+      const spawned: Array<[NetField, (w: BitWriter) => void]> = process.env.LOKI_ASC_SPAWNED_ATTRS === "0" ? [] : [rawField(4, "SpawnedAttributes", (w) => {
+        w.uint16(2); w.packed32(1); writeNetGuid(w, carrierGuid(ord) + 2n); w.packed32(2); writeNetGuid(w, carrierGuid(ord) + 4n); w.packed32(0);
+      })];
+      this.propPayload(ai, [...spawned, rawField(7, "OwnerActor", (w) => writeNetGuid(w, carrierGuid(ord))), rawField(8, "AvatarActor", (w) => writeNetGuid(w, p.actorGuid))]);
       this.sendBunch(conn, (w) => this.writeStableBlock(w, asc, true, ai),
         { ch, reliable: true, nameIndex: EChannelName.Actor, exports: [{ guid: asc, path: "AbilitySystemComponent", outer: carrierGuid(ord), noLoad: true }] });
     }
@@ -1968,6 +2119,68 @@ export class UEGameServer {
    *  hero open and is within LOKI_CAST_RANGE: ASC RepAnimMontageInfo (handle 11, retail wire — castvis.ts), with OwnerActor /
    *  AvatarActor (h7/h8) the first time so the observer's ASC knows which body to animate. The caster's own client predicts its
    *  montage locally, so it is skipped. Each play flips ForcePlayBit (PlayInstanceId & 1), which is what makes observers replay. */
+  /** Humans live in `players` under their connection key, bots under their id; every match event carries the id. */
+  private playerById(id: string): Player | undefined {
+    const direct = this.players.get(id); if (direct) return direct;
+    for (const pl of this.players.values()) if (pl.id === id) return pl;
+    return undefined;
+  }
+  private playerByActorGuid(g: bigint): Player | undefined { for (const pl of this.players.values()) if (pl.actorGuid === g) return pl; return undefined; }
+
+  /** projectiles.ts: one shot = one projectile actor opened on every *other* connection near the caster (the caster's own client
+   *  predicts its shot). `ability` = a bot's bolt/barrage cast (the hero's ability projectile), else its LMB shot. */
+  private proj = new Proj.Projectiles<UEConn>({ sendBunch: (c, b, o) => { this.sendBunch(c, b, { ...o, nameIndex: EChannelName.Actor }); }, log: (m) => this.log(m) });
+  private projLog = 0;
+  private lastShotMontage = new Map<string, number>();
+  private spawnShot(caster: Player, target: Player | null, why: string, ability = false) {
+    if (process.env.LOKI_PROJECTILES === "0" || !caster.alive) return;
+    const hero = heroBlueprint(caster.heroId).id;
+    const cls = ability ? Proj.abilityProjectileFor(hero) : Proj.projectileFor(hero);
+    if (!cls) return;
+    const conns: UEConn[] = [];
+    for (const conn of this.conns.values()) {
+      if (conn.state !== "joined") continue;
+      const key = this.key(conn.addr);
+      if (caster.connKey === key) continue;
+      if (!conn.channels.has(caster.channel + 1)) continue;
+      const self = [...this.players.values()].find((p) => p.connKey === key);
+      if (self && Math.hypot(self.x - caster.x, self.y - caster.y) > CAST_RANGE) continue;
+      conns.push(conn);
+    }
+    if (!conns.length) return;
+    const spec = Proj.aimShot(cls, [caster.x, caster.y, caster.z], caster.yaw, target ? [target.x, target.y, target.z] : null,
+      this.worldTime(), caster.actorGuid, Math.max(0, caster.team), skinBundle(caster));
+    const slot = this.proj.spawn(spec, conns);
+    if (slot >= 0 && this.projLog++ < 120) this.log(`[proj] ${caster.id} ${why} ${cls.obj} slot=${slot} conns=${conns.length}${cls.measured ? "" : " (speed unmeasured)"}`);
+  }
+
+  /** Aimed human casts. A human's ability hits on the server: waits up to AIM_WAIT_MS for that cast's target data (48 may trail
+   *  the 50), resolves aimed hits in the sim, and for held weapons (full-auto, flamethrower, beams) keeps ticking until release. */
+  private humanAim = new Map<string, Gas.Aim & { handle: number; at: number }>();
+  private aimLogged = new Map<string, number>();
+  private pendingCasts = new Map<string, { handle: number; timer: ReturnType<typeof setTimeout>; fire: () => void }>();
+  private holdTimers = new Map<string, ReturnType<typeof setInterval>>();
+  private humanCast(p: Player, handle: number, sim: string, cls: string) {
+    const fire = () => {
+      const a = this.humanAim.get(p.id);
+      const fresh = a && Date.now() - a.at < 1500 ? a : undefined;
+      const targetIds = fresh?.actors?.map((g) => this.playerByActorGuid(BigInt(g))?.id).filter((x): x is string => !!x);
+      const res = this.match.requestAbility(p.id, sim, fresh ? { yaw: fresh.yaw, point: fresh.point, targetIds } : undefined);
+      if (!res.ok && res.reason !== "cooldown" && res.reason !== "unavailable") this.log(`[gas] sim ${sim} refused: ${res.reason}`);
+      return res;
+    };
+    const prev = this.pendingCasts.get(p.id); if (prev) { clearTimeout(prev.timer); this.pendingCasts.delete(p.id); prev.fire(); }
+    const timer = setTimeout(() => { this.pendingCasts.delete(p.id); fire(); }, AIM_WAIT_MS);
+    this.pendingCasts.set(p.id, { handle, timer, fire });
+    if (sim === "primary" && HELD_RE.test(cls)) {
+      const old = this.holdTimers.get(p.id); if (old) clearInterval(old);
+      let n = 0;
+      const iv = setInterval(() => { if (++n * HOLD_TICK_MS > HOLD_MAX_MS || !this.match.get(p.id)?.alive) { clearInterval(iv); this.holdTimers.delete(p.id); return; } fire(); }, HOLD_TICK_MS);
+      this.holdTimers.set(p.id, iv);
+    }
+  }
+  private stopHold(p: Player) { const iv = this.holdTimers.get(p.id); if (iv) { clearInterval(iv); this.holdTimers.delete(p.id); } }
+
   private castLog = 0;
   private broadcastCastMontage(caster: Player, row: CastVis.MontageRow | null, why: string) {
     if (!CAST_MONTAGE || !REP_CARRIER || !row || !caster.spawned || !caster.alive) return;
@@ -2031,14 +2244,28 @@ export class UEGameServer {
           const spec = st.specs.find((s) => s.handle === t.handle);
           this.sendAsc(conn, p, [Gas.ascField(Gas.ASC.ClientActivateAbilitySucceed, Gas.encodeClientActivateAbilitySucceed(t.handle, t.key))]);
           if (spec) this.broadcastCastMontage(p, CastVis.montageForSpell(heroBlueprint(p.heroId).id, spec.cls), spec.cls);
+          if (spec?.inputId === 3) this.spawnShot(p, null, spec.cls); // other clients see this human's LMB shot
           const sim = spec ? ABILITY_SIM[spec.inputId] : undefined;
-          if (sim) { const res = this.match.requestAbility(p.id, sim); if (!res.ok && res.reason !== "cooldown") this.log(`[gas] sim ${sim} refused: ${res.reason}`); }
+          if (sim) this.humanCast(p, t.handle, sim, spec?.cls ?? "");
           const endMs = Number(process.env.LOKI_GAS_END_MS || (spec?.inputId === 3 ? 450 : 700));
           setTimeout(() => {
+            this.stopHold(p);
             this.sendAsc(conn, p, [Gas.ascField(Gas.ASC.ClientEndAbility, Gas.encodeClientEndAbility(t.handle, { mode: Gas.ActivationMode.Confirmed, key: t.key }))]);
             setTimeout(() => { st.ackKey++; this.sendAsc(conn, p, [Gas.ascField(Gas.ASC.ReplicatedPredictionKeyMap, Gas.ackPredictionKey(t.key, st.ackKey))]); }, 10);
           }, endMs);
           this.log(`[gas] activate ${p.id} handle=${t.handle} ${spec?.cls ?? "?"} key=${t.key.current}`);
+        } else if (f.idx === Gas.ASC.ServerSetInputReleased || f.idx === Gas.ASC.ServerEndAbility || f.idx === Gas.ASC.ServerCancelAbility) {
+          this.stopHold(p);
+        } else if (f.idx === Gas.ASC.ServerSetReplicatedTargetData) {
+          const td = Gas.decodeServerSetReplicatedTargetData(f.data, f.bits);
+          const aim = Gas.aimFromTargetData(td, [p.x, p.y, p.z]);
+          if (aim) this.humanAim.set(p.id, { ...aim, handle: td.handle, at: Date.now() });
+          if (AIM_LOG && (this.aimLogged.get(p.id) ?? 0) < 40) {
+            this.aimLogged.set(p.id, (this.aimLogged.get(p.id) ?? 0) + 1);
+            this.log(`[aim] ${p.id.slice(0, 8)} h=${td.handle} items=${td.items.map((i) => i.index).join(",")} yaw=${aim?.yaw?.toFixed(1)} pt=${aim?.point?.map((v) => Math.round(v)).join(",") ?? "-"} act=${aim?.actors?.join(",") ?? "-"}${td.error ? ` err=${td.error}` : ""}`);
+          }
+          const pend = this.pendingCasts.get(p.id);
+          if (pend && pend.handle === td.handle) { clearTimeout(pend.timer); this.pendingCasts.delete(p.id); pend.fire(); }
         } else if (f.idx === Gas.ASC.ServerSetBufferedSpell) {
           const d = Gas.decodeServerSetBufferedSpell(f.data, f.bits).data;
           if (d) this.sendAsc(conn, p, [Gas.ascField(Gas.ASC.ClientClearBufferedSpell, Gas.encodeClientClearBufferedSpell(d.handle))]);
@@ -2475,7 +2702,7 @@ export class UEGameServer {
     sendBunch: (conn, body, opts) => { this.sendBunch(conn, body, { ...opts, nameIndex: EChannelName.Actor }); },
     ord: (p) => this.statsOrdinal(p as Player),
     mode: () => this.armoryMode(),
-    player: (id) => this.players.get(id),
+    player: (id) => this.playerById(id),
     connOf: (p) => [...this.conns.values()].find((c) => this.key(c.addr) === (p as Player).connKey),
     gold: (p) => this.match.lootGoldOf(p.id),
     spendGold: (p, amount) => this.match.spendLootGold(p.id, amount),
@@ -2534,23 +2761,55 @@ export class UEGameServer {
 
   /** ClientVisibleSetDelta on the owned PlayerState: the full set (baseline 0 -> set 1) of every hero open on this connection.
    *  The client's VisibilityReceiver hides any actor (and its attachments) the server has not listed. */
+  /** ALokiPlayerState::ClientVisibleSetDelta as chained deltas (base = the previous set id, reliable/in-order; ≤40 adds and ≤40
+   *  removes per RPC, VisibleUnitsDelta::MaximumActorsPerArray). The client draws only units in this set. An enemy hero hiding in
+   *  brush (brush.ts) is left out, so it disappears from the observer's screen; syncVisibleSets re-runs this every 500 ms. */
   private sendVisibleSet(conn: UEConn, owner: Player) {
     if (!REP_VISIBLE) return;
-    const guids = [...this.players.values()].filter((q) => conn.channels.has(q.channel + 1)).map((q) => q.actorGuid);
-    // own pawn first, at most 40 per array (VisibleUnitsDelta::MaximumActorsPerArray)
-    guids.sort((a, b) => (a === owner.actorGuid ? -1 : b === owner.actorGuid ? 1 : 0));
-    const list = guids.slice(0, 40);
-    conn.visSetId = (conn.visSetId || 0) + 1;
-    const p = new BitWriter(1024);
-    p.bit(true); // param send bit
-    p.uint32(0); p.uint32(conn.visSetId);
-    p.wrapped(list.length, 128); for (const g of list) p.packed64(g);
-    p.wrapped(0, 128);
-    const field = new BitWriter(p.bits + 64);
-    field.serializeIntVar(VIS_FIELD, VIS_FIELD_MAX); field.packed32(p.bits); field.bitsFrom(p.buffer(), p.bits);
-    this.sendBunch(conn, (w) => writeContentBlock(w, false, true, field.buffer(), field.bits),
-      { ch: owner.channel - 1, reliable: true, nameIndex: EChannelName.Actor });
-    this.log(`[ue] visible set ${conn.visSetId} -> ${owner.id} actors=${list.length}`);
+    const me = this.match.get(owner.id);
+    const hidden = (q: Player) => {
+      if (!Brush.BRUSH_ENABLED || q === owner || !me || q.team === owner.team) return false;
+      const c = this.match.get(q.id); if (!c || !c.alive) return false;
+      return Brush.concealed(this.currentMap, { x: me.x, y: me.y, z: me.z, team: me.team }, { x: c.x, y: c.y, z: c.z, team: c.team, lastAttackMs: c.lastAttackMs });
+    };
+    const want = [...this.players.values()].filter((q) => conn.channels.has(q.channel + 1) && !hidden(q)).map((q) => q.actorGuid);
+    want.sort((a, b) => (a === owner.actorGuid ? -1 : b === owner.actorGuid ? 1 : 0)); // own pawn first
+    const cur = conn.visSet ?? new Set<bigint>();
+    const wantSet = new Set(want);
+    const adds = want.filter((g) => !cur.has(g)), rems = [...cur].filter((g) => !wantSet.has(g));
+    if (conn.visSetId && !adds.length && !rems.length) return;
+    let sent = 0;
+    do {
+      const a = adds.splice(0, 40), r = rems.splice(0, 40);
+      const base = conn.visSetId || 0;
+      conn.visSetId = base + 1;
+      const p = new BitWriter(1024 + (a.length + r.length) * 40);
+      p.bit(true); // param send bit
+      p.uint32(base); p.uint32(conn.visSetId);
+      p.wrapped(a.length, 128); for (const g of a) p.packed64(g);
+      p.wrapped(r.length, 128); for (const g of r) p.packed64(g);
+      const field = new BitWriter(p.bits + 64);
+      field.serializeIntVar(VIS_FIELD, VIS_FIELD_MAX); field.packed32(p.bits); field.bitsFrom(p.buffer(), p.bits);
+      this.sendBunch(conn, (w) => writeContentBlock(w, false, true, field.buffer(), field.bits),
+        { ch: owner.channel - 1, reliable: true, nameIndex: EChannelName.Actor });
+      for (const g of a) cur.add(g); for (const g of r) cur.delete(g);
+      sent++;
+    } while (adds.length || rems.length);
+    conn.visSet = cur;
+    if (sent && (conn.visSetId < 40 || conn.visSetId % 50 === 0)) this.log(`[ue] visible set ${conn.visSetId} -> ${owner.id} units=${cur.size}`);
+  }
+  /** Keep every joined connection's visible set in step (brush hides/reveals, heroes opening/closing). */
+  private lastVisSync = 0;
+  private syncVisibleSets() {
+    const now = Date.now();
+    if (now - this.lastVisSync < 500) return;
+    this.lastVisSync = now;
+    for (const conn of this.conns.values()) {
+      if (conn.state !== "joined" || !conn.visSetId) continue;
+      const k = this.key(conn.addr);
+      const owner = [...this.players.values()].find((p) => p.connKey === k && !p.isBot);
+      if (owner) this.sendVisibleSet(conn, owner);
+    }
   }
 
   private spawnTeams(conn: UEConn, self: Player) {
@@ -2608,7 +2867,8 @@ export class UEGameServer {
    *  so for Breach this is a no-op unless a previous non-Breach profile has to be undone. LOKI_MODES=0 = off. */
   private applyModeProfile() {
     const prof = modeProfileFor(this.currentGameMode, this.currentMap, this.currentQueueId);
-    if (!prof && !this.modeProfile) return;
+    const plainBreach = !prof && /LVL_SkylandsBreach$/.test(this.currentMap);
+    if (!prof && !this.modeProfile && !plainBreach) return;
     if (prof?.key === this.modeProfile?.key && this.modeAppliedTo === this.match) return;
     const base = this.config.rules;
     const clear: Partial<MatchRules> = {
@@ -2618,7 +2878,7 @@ export class UEGameServer {
     };
     const { abilities: _a, ...baseRules } = base;
     const rules: Partial<MatchRules> = {
-      ...baseRules, maxPlayers: this.options.maxPlayers, ...clear, ...(prof?.rules || {}),
+      ...baseRules, maxPlayers: this.options.maxPlayers, ...clear, ...(plainBreach ? BREACH_RULES : {}), ...(prof?.rules || {}),
       zone: { ...base.zone, ...(prof?.rules.zone || {}) }, shot: { ...base.shot, ...(prof?.rules.shot || {}) },
     };
     const mode = resolveMode(this.currentGameMode, this.currentMap);
@@ -2665,7 +2925,7 @@ export class UEGameServer {
   private onModeEvent(event: MatchEvent) {
     if (!this.modeProfile) return;
     if (event.type === "respawn" && event.x !== undefined && process.env.LOKI_MODE_RESPAWN_TP !== "0") {
-      const pl = this.players.get(event.id);
+      const pl = this.playerById(event.id);
       const conn = pl && !pl.isBot ? this.conns.get(pl.connKey) : undefined;
       if (pl && conn && conn.state === "joined" && pl.spawned) {
         const dest: [number, number, number] = [event.x, event.y!, event.z!];
@@ -3230,9 +3490,9 @@ export class UEGameServer {
   /** Retail kill feed: ALokiGameState::MulticastPlayerKilled (GS field 61, bound 63), reliable on the GameState channel to
    *  every connection, one Knocked then one Dead event per elimination (FFA sends the pair together; v22 capture). */
   private sendKillFeed(event: { killer: string; victim: string; assistants: string[]; weapon: string }) {
-    const victim = this.players.get(event.victim); if (!victim) return;
-    const killer = event.killer === "zone" ? undefined : this.players.get(event.killer);
-    const assists = event.assistants.map((id) => this.players.get(id)?.psGuid).filter((g): g is bigint => g !== undefined);
+    const victim = this.playerById(event.victim); if (!victim) return;
+    const killer = event.killer === "zone" ? undefined : this.playerById(event.killer);
+    const assists = event.assistants.map((id) => this.playerById(id)?.psGuid).filter((g): g is bigint => g !== undefined);
     const teamWipe = victim.team >= 0 && ![...this.players.values()].some((p) => p !== victim && p.team === victim.team && p.alive);
     const abyss = event.weapon === "void" || event.weapon === "abyss" || victim.z < Number(process.env.LOKI_RESCUE_Z || -700);
     const max = Number(process.env.LOKI_GS_FIELD_MAX || 63);
@@ -3259,7 +3519,7 @@ export class UEGameServer {
   }
 
   private sendPcRpc(conn: UEConn, player: Player, name: string, idx: number, params: (w: BitWriter) => void,
-    exports?: GuidExport[], mustBeMapped?: bigint[], quiet = false) {
+    exports?: GuidExport[], mustBeMapped?: bigint[], quiet = false, reliable = true) {
     const max = Number(process.env.LOKI_PC_FIELD_MAX || 162);
     const p = new BitWriter(256);
     params(p);
@@ -3269,8 +3529,54 @@ export class UEGameServer {
     field.bitsFrom(p.buffer(), p.bits);
     this.sendBunch(conn, (w) => {
       writeContentBlock(w, false, true, field.buffer(), field.bits);
-    }, { ch: player.channel, reliable: true, nameIndex: EChannelName.Actor, exports, mustBeMapped });
+    }, { ch: player.channel, reliable, nameIndex: EChannelName.Actor, exports, mustBeMapped });
     if (!quiet) this.log(`[ue] ${name} -> ${player.id} idx=${idx} max=${max} bits=${field.bits}`);
+  }
+
+  /** Damage numbers / hit markers: PC 116 ClientNotifyDamageDealt to a human attacker, PC 117 ClientNotifyDamageTaken to a human
+   *  victim (gas.ts encoder). Only GUIDs that are open on that connection go in; the class / effect / attribute-set references
+   *  retail also sends stay null, and ExecutionTags carries retail's most common tag (70, LOKI_DMG_TAGS). Storm ticks send none. */
+  private dmgNotifyCount = 0;
+  private sendDamageNotify(ev: { source: string; target: string; amount: number; hp: number; shieldDamage?: number; killed?: boolean }) {
+    const src = ev.source === "zone" ? undefined : this.playerById(ev.source), dst = this.playerById(ev.target);
+    if (!dst || ev.amount <= 0 || ev.source === "zone") return;
+    const shield = Math.min(ev.amount, ev.shieldDamage ?? 0);
+    const tags = (process.env.LOKI_DMG_TAGS ?? "70").split(",").filter(Boolean).map(Number);
+    const build = (other: bigint, conn: UEConn) => {
+      const open = (pl: Player | undefined) => !!pl && (pl.connKey === this.key(conn.addr) || conn.channels.has(pl.channel + 1));
+      const srcOpen = open(src), dstOpen = open(dst);
+      const g = (ok: boolean, v: bigint | undefined) => (ok && v ? v : 0n);
+      return Gas.encodeDamageNotify({
+        other,
+        stat: {
+          gameTime: this.worldTime(), bKilledTarget: !!ev.killed, bDownedTarget: !!ev.killed,
+          totalDamage: ev.amount, shieldDamage: shield, healthDamage: ev.amount - shield, damageMitigatedByArmor: 0,
+          sourceClass: 0, targetClass: 0, sourceActor: g(srcOpen, src?.actorGuid), targetActor: g(dstOpen, dst.actorGuid),
+          targetActorLocation: [dst.x, dst.y, dst.z],
+          sourceCharacter: g(srcOpen, src?.actorGuid), sourceCharacterClass: 0,
+          sourceCharacterLocation: src ? [src.x, src.y, src.z] : [dst.x, dst.y, dst.z],
+          sourcePlayer: g(srcOpen, src?.psGuid), targetPlayer: g(dstOpen && !dst.isBot, dst.psGuid), sourceEffectClass: 0, sourceAbilityClass: 0,
+        },
+        spec: { def: 0, modifiedAttributes: [], duration: 0, period: 0, chance: 1, stackCount: 1, level: 0,
+          context: src && srcOpen ? { instigator: src.psGuid, effectCauser: src.actorGuid, sourceObject: src.actorGuid, actors: [] } : null },
+        executionTags: tags,
+      });
+    };
+    const quiet = this.dmgNotifyCount++ >= 20;
+    if (src && !src.isBot) {
+      const conn = this.conns.get(src.connKey);
+      if (conn?.state === "joined" && conn.channels.has(dst.channel + 1)) {
+        const w = build(dst.actorGuid, conn);
+        this.sendPcRpc(conn, src, "ClientNotifyDamageDealt", Gas.PC.ClientNotifyDamageDealt, (p) => p.bitsFrom(w.buffer(), w.bits), undefined, undefined, quiet, DMG_NOTIFY_RELIABLE);
+      }
+    }
+    if (!dst.isBot) {
+      const conn = this.conns.get(dst.connKey);
+      if (conn?.state === "joined") {
+        const w = build(src && conn.channels.has(src.channel + 1) ? src.actorGuid : 0n, conn);
+        this.sendPcRpc(conn, dst, "ClientNotifyDamageTaken", Gas.PC.ClientNotifyDamageTaken, (p) => p.bitsFrom(w.buffer(), w.bits), undefined, undefined, quiet, DMG_NOTIFY_RELIABLE);
+      }
+    }
   }
 
   /** One content-block property payload: packed handles + typed data, terminator 0.
@@ -3558,6 +3864,8 @@ export class UEGameServer {
       this.syncMatchState();
       this.capture?.tick(); // [capture] hook
       this.interact?.tick(); // [armory] hook: push purse changes (kill gold, loot) to each owner's wallet
+      this.proj.tick(); // close projectiles whose flight is over
+      this.syncVisibleSets();
     }
     for (const [key, conn] of this.conns) {
       this.drainOut(conn);

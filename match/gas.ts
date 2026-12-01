@@ -62,7 +62,7 @@ export const ASC = {
   ClientActivateCorrectedAbility: 52, ClientBroadcastPreInterruptSpell: 53, ClientClearBufferedSpell: 54, ClientStartBufferedSpell: 55,
   ServerSendReactivationEvent: 56, ServerSetBufferedSpell: 57, ServerSetDerivedPredictionKeys: 58,
 } as const;
-export const PC = { ClientNotifyDamageDealt: 116, ClientNotifyDamageTaken: 117 } as const;
+export const PC = { ClientNotifyDamageDealt: 116, ClientNotifyDamageTaken: 117, ClientPlatformDisconnect: 123 } as const;
 export const GS = { MulticastPlayerKilled: 61 } as const;
 
 // ------------------------------------------------------------------ bit primitives
@@ -752,3 +752,69 @@ export function heroGrants(hero: string): GrantRow[] {
 }
 /** The retail-measured FireFox grant (flow 7038's initial ActivatableAbilities, shared passives included), paths resolved. */
 export function retailFireFoxGrants() { return grantsJson().retail["7038"]!.specs; }
+
+// ------------------------------------------------------------------ 48 ServerSetReplicatedTargetData (full decode)
+/** Struct-cache order (lowercase name descending), the client's target-data struct cache: 0 YawTargetedSpell, 1 VectorTargeting_AreaOfEffect,
+ *  2 VectorTargeting, 3 SingleTargetHit, 4 LocationInfo, 5 ChanneledYawSpell, 6 ChanneledUntargetedSpell, 7 ChanneledLocationSpell,
+ *  8 AreaOfEffectTargetedSpell, 9 ActorTargetedSpell, 10 ActorArray, 11 base, 12 IntegerTargetData. */
+export interface TargetLocation { type: number; translation?: [number, number, number]; actor?: number }
+export interface TargetItem {
+  index: number; f8?: number; fc?: number; u32?: number; channelLocation?: [number, number, number];
+  actors?: number[]; location?: [number, number, number]; source?: TargetLocation; target?: TargetLocation; destination?: TargetLocation;
+  cursorStart?: [number, number, number]; cursorEnd?: [number, number, number];
+}
+export interface TargetData { handle: number; items: TargetItem[]; error?: string }
+export function decodeServerSetReplicatedTargetData(buf: Uint8Array, bits: number): TargetData {
+  const r = new BitReader(buf, bits);
+  const out: TargetData = { handle: 0, items: [] };
+  const vec = (): [number, number, number] => [r.double(), r.double(), r.double()];
+  const obj = () => guidOut(r);
+  const loc = (): TargetLocation => {
+    const type = r.uint8();
+    if (type === 0) { r.double(); r.double(); r.double(); r.double(); const t = vec(); vec(); return { type, translation: t }; }
+    if (type === 1) return { type, actor: obj() };
+    if (type === 2) { const actor = obj(); if (r.bit()) r.packed32(); else { const n = r.int32(); r.bitsFrom(Math.abs(n) * (n < 0 ? 16 : 8)); } r.int32(); return { type, actor }; }
+    throw new Error(`location type ${type}`);
+  };
+  const actors = (countBits: number, max: number) => { const n = readBitsN(r, countBits); if (n > max) throw new Error("actor count"); const a: number[] = []; for (let i = 0; i < n; i++) a.push(obj()); return a; };
+  try {
+    if (r.bit()) out.handle = r.int32();
+    if (r.bit()) readPredictionKey(r);
+    if (r.bit()) {
+      r.uint8(); const num = r.uint8();
+      for (let i = 0; i < num; i++) {
+        const it: TargetItem = { index: r.uint8() };
+        switch (it.index) {
+          case 0: case 5: it.f8 = r.float(); it.fc = r.float(); break;
+          case 6: case 12: it.u32 = r.uint32(); break;
+          case 7: r.float(); it.channelLocation = vec(); break;
+          case 8: case 9: { it.actors = actors(4, 8); const has = r.uint32(); if (has) it.location = vec(); break; }
+          case 4: it.source = loc(); it.target = loc(); break;
+          case 10: it.source = loc(); it.actors = actors(6, 31); break;
+          case 1: case 2: it.source = loc(); it.target = loc(); it.destination = loc(); it.cursorStart = vec(); it.cursorEnd = vec(); if (it.index === 1) it.actors = actors(4, 8); break;
+          default: throw new Error(`undecoded struct ${it.index}`);
+        }
+        out.items.push(it);
+      }
+    }
+  } catch (err) { out.error = err instanceof Error ? err.message : String(err); }
+  return out;
+}
+
+/** Aim carried by one target-data RPC, in world space: a yaw (degrees), a point, and/or explicit actor GUIDs. */
+export interface Aim { yaw?: number; point?: [number, number, number]; actors?: number[] }
+export function aimFromTargetData(td: TargetData, from: [number, number, number]): Aim | null {
+  const aim: Aim = {};
+  const pt = (p?: [number, number, number]) => { if (p && p.every(Number.isFinite) && (p[0] || p[1])) { aim.point = p; aim.yaw = Math.atan2(p[1] - from[1], p[0] - from[0]) * 180 / Math.PI; } };
+  for (const it of td.items) {
+    if ((it.index === 0 || it.index === 5) && Number.isFinite(it.f8)) aim.yaw = it.f8!;
+    if (it.cursorEnd) pt(it.cursorEnd);
+    else if (it.destination?.translation) pt(it.destination.translation);
+    else if (it.target?.translation) pt(it.target.translation);
+    if (it.location) pt(it.location);
+    if (it.channelLocation) pt(it.channelLocation);
+    if (it.actors?.length) aim.actors = [...(aim.actors ?? []), ...it.actors];
+    if (it.target?.type === 1 && it.target.actor) aim.actors = [...(aim.actors ?? []), it.target.actor];
+  }
+  return aim.yaw === undefined && !aim.point && !aim.actors ? null : aim;
+}
